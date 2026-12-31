@@ -7,7 +7,14 @@ class Bloodtest < Formula
   on_macos do
     on_arm do
       url "https://github.com/Vaestro/bloodtest/releases/download/v0.2.1/bloodtest-v0.2.1-darwin-arm64.tar.gz"
-      sha256 "0a57b88998178729d7426ca2bec015e95eb72ff4e69c7c1dbe0eed6116847bb3"
+      sha256 "ab80814e812c5dac3b5e4c7a72a2d036389fb42fc208bce28d9e61ec5530bfbb"
+    end
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/Vaestro/bloodtest/releases/download/v0.2.1/bloodtest-v0.2.1-linux-x64.tar.gz"
+      sha256 "ed1aef36399fc77227db49fe7493d5a9609e4d1abd26f70cf8180e0275c85c53"
     end
   end
 

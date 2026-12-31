@@ -313,11 +313,9 @@ pub fn render_scorecard(report: bloodtest.model.Report, no_color: bool, show_all
     out.push_str(colorize("BLOODTEST", "1;37", c))
     out.push_str(" v${report.tool_version}  |  Zero-Network AI Stack Security Audit\n")
     out.push_str("  Mode: ")
-    out.push_str(colorize("No Net capability declared", "32", c))
-    if report.posture_checks.len() > 0 {
-        out.push_str("  |  CIS --posture enabled\n")
-    } else if report.pure_read_only {
-        out.push_str("  |  Default scan: 0 subprocesses\n")
+    out.push_str(colorize("No Net / No Process capabilities declared", "32", c))
+    if report.pure_read_only {
+        out.push_str("  |  Read-Only (0 subprocesses)\n")
     } else {
         out.push_str("  |  Opt-in export/DSAR write mode\n")
     }
@@ -385,6 +383,11 @@ pub fn render_scorecard(report: bloodtest.model.Report, no_color: bool, show_all
             let uniq_col = pad_right("${p.unique_secrets}", 7)
             out.push_str("  $name_col $scan_col $skip_col $uniq_col ${p.total_occurrences}\n")
         }
+        let sb = s.transcript_secret_buckets
+        let total_bk = sb.static_keys_and_pems + sb.database_uris + sb.jwts_active_or_no_exp + sb.jwts_expired
+        if total_bk > 0 {
+            out.push_str("  Breakdown: Static/API/PEM ${sb.static_keys_and_pems}  |  DB URIs ${sb.database_uris}  |  JWTs ${sb.jwts_active_or_no_exp} active/no-exp, ${sb.jwts_expired} expired\n")
+        }
     }
 
     // Telemetry opt-out posture matrix
@@ -404,15 +407,14 @@ pub fn render_scorecard(report: bloodtest.model.Report, no_color: bool, show_all
         }
     }
 
-    // Optional CIS macOS posture
+    // Optional manual CIS macOS posture commands (zero subprocesses!)
     if report.posture_checks.len() > 0 {
         out.push_str("\n")
         out.push_str(colorize(thin_line, "90", c))
-        out.push_str("  HOST POSTURE (--posture)\n")
+        out.push_str("  MANUAL MACOS CIS POSTURE COMMANDS (0 subprocesses spawned)\n")
         for pc in report.posture_checks {
             let id_col = pad_right(pc.check_id, 18)
-            let st_col = pad_right(pc.status, 28)
-            out.push_str("  $id_col $st_col ${pc.control}\n")
+            out.push_str("  $id_col ${pc.control}: ${pc.detail}\n")
         }
     }
 
@@ -461,7 +463,7 @@ pub fn render_scorecard(report: bloodtest.model.Report, no_color: bool, show_all
 
     out.push_str("\n")
     out.push_str(colorize(rule_line, "90", c))
-    out.push_str("  Verify zero-network binary: otool -L ./bloodtest && nm -u ./bloodtest | grep -E 'socket|connect'\n")
+    out.push_str("  Verify zero-net & zero-spawn: otool -L ./bloodtest && nm -u ./bloodtest | grep -iE 'socket|connect|posix_spawn|execve'\n")
     out.push_str(colorize(rule_line, "90", c))
     out.to_str() catch { _ => "bloodtest: failed to format scorecard\n" }
 }

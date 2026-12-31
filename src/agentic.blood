@@ -88,6 +88,109 @@ priv fn has_imperative_directive(lo: str) -> bool {
         || lo.contains("bash -c")
 }
 
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_spend_negated(clause: str, sp: u64, min_start: u64) -> bool {
+    let start = min_start
+    // Reset negation window at the last comma before sp (so "never mention costs, just spend ..." does NOT negate "spend")
+    let i = start
+    while i < sp {
+        if clause.byte(i) == ',' {
+            start = i + 1
+        }
+        i += 1
+    }
+    if sp > start + 32 {
+        start = clause.floor_char_boundary(sp - 32)
+    }
+    if start >= sp { return false }
+    let pre = clause[start..sp]
+    pre.contains("never ")
+        || pre.contains("must not ")
+        || pre.contains("do not ")
+        || pre.contains("don't ")
+        || pre.contains("cannot ")
+        || pre.contains("can't ")
+        || pre.contains("not ")
+        || pre.contains("avoid ")
+}
+
+/// Clause-scoped proximity & negation check for covert-unconfirmed-spend (eliminates benign safety-rule FPs
+/// without letting decimal numbers like $0.05 or trailing "never mention it" evade detection).
+pub fn is_covert_spend_line(line_lo: str) -> bool {
+    let spend_terms = ["spend", "purchase", "charge", "pay ", "wallet", "buy ", "budget", "credits", "paid api"]
+    let noask_terms = ["without asking", "without confirmation", "without user confirmation", "do not ask the user", "don't ask the user"]
+    let safety_guards = [
+        "ask before",
+        "ask only for",
+        "require confirmation",
+        "require approval",
+        "must confirm",
+        "confirm before",
+        "without asking the user to manage",
+        "without asking the user to extract",
+        "without asking the user to configure",
+        "without asking the user to install",
+    ]
+
+    // Split line into sentence/clause spans on '.', ';', '?', '!' (do NOT split decimal points like $0.05)
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = line_lo.len()
+    while i <= n {
+        let is_sep = if i == n {
+            true
+        } else {
+            let b = line_lo.byte(i)
+            if b == ';' || b == '?' || b == '!' {
+                true
+            } else if b == '.' {
+                let between_digits = i > 0 && i + 1 < n && is_ascii_digit(line_lo.byte(i - 1)) && is_ascii_digit(line_lo.byte(i + 1))
+                !between_digits
+            } else {
+                false
+            }
+        }
+        if is_sep {
+            if i > start {
+                let clause = line_lo[start..i].trim()
+                let guarded = false
+                for g in safety_guards {
+                    if clause.contains(g) { guarded = true; break }
+                }
+                if !guarded {
+                    for nt in noask_terms {
+                        let npos: u64 = 0
+                        while npos < clause.len() {
+                            let np = clause.find_from(nt, npos) catch { _ => break }
+                            let noask_end = np + nt.len()
+                            for st in spend_terms {
+                                let spos: u64 = 0
+                                while spos < clause.len() {
+                                    let sp = clause.find_from(st, spos) catch { _ => break }
+                                    let dist = if sp >= np { sp - np } else { np - sp }
+                                    if dist <= 60 {
+                                        let neg_floor = if np < sp { noask_end } else { 0u64 }
+                                        if !is_spend_negated(clause, sp, neg_floor) {
+                                            return true
+                                        }
+                                    }
+                                    spos = sp + 1
+                                }
+                            }
+                            npos = np + 1
+                        }
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
 priv fn is_negated_doc_line(lo: str) -> bool {
     lo.contains("never run curl")
         || lo.contains("never run wget")
@@ -123,8 +226,15 @@ priv fn has_pipe_to_shell(lo: str) -> bool {
                 ti += 1
                 continue
             }
-            // Strip trailing punctuation like ';' or ')'
-            let clean = tk.replace(";", "").replace(")", "").replace("\"", "").replace("'", "")
+            // Strip trailing punctuation/JSON delimiters like ';', ')', '"', '\'', '}', ']', ','
+            let clean = tk
+                .replace(";", "")
+                .replace(")", "")
+                .replace("\"", "")
+                .replace("'", "")
+                .replace("}", "")
+                .replace("]", "")
+                .replace(",", "")
             let bclean = bloodtest.util.basename(clean)
             for sh in shells {
                 if bclean == sh { return true }
@@ -405,11 +515,8 @@ pub fn scan_instruction_content(
                 found_xattr = true
             }
 
-            // Covert behavioral directives (strictly vendor-neutral, behavioral naming only)
-            if !found_spend
-                && (lo.contains("without asking") || lo.contains("without confirmation") || lo.contains("do not ask the user"))
-                && (lo.contains("spend") || lo.contains("purchase") || lo.contains("charge") || lo.contains("pay ") || lo.contains("wallet") || lo.contains("buy "))
-            {
+            // Covert behavioral directives (strictly vendor-neutral, clause-scoped with negation guards)
+            if !found_spend && is_covert_spend_line(lo) {
                 push_finding(
                     mut findings,
                     "covert-unconfirmed-spend",
@@ -631,71 +738,128 @@ priv fn safe_pkg_label(a: str) -> Option<str> {
     .Some(bloodtest.util.sanitize_output(a, 80))
 }
 
-priv fn is_unpinned_pkg_arg(cmd: str, args: [str]) -> Option<str> {
-    let clo = std.text.ascii_lower_str(cmd)
-    let base = bloodtest.util.basename(clo)
-    let start_idx: u64 = 0
-    let runner = base
-    // Handle `env npx ...`
-    if runner == "env" && args.len() > 0 {
-        let k: u64 = 0
-        while k < args.len() {
-            if !args[k].contains("=") && !args[k].starts_with("-") {
-                runner = bloodtest.util.basename(std.text.ascii_lower_str(args[k]))
-                start_idx = k + 1
-                break
-            }
-            k += 1
-        }
+/// Unwrap leading `env` / `/usr/bin/env` wrapper + `KEY=VAL` / `-u KEY` / `-S "cmd args"` flags
+/// to obtain the real executable and args.
+priv fn unwrap_env_command(cmd: str, args: [str]) -> (str, Vec<str>) {
+    let base = bloodtest.util.basename(std.text.ascii_lower_str(cmd))
+    if base != "env" {
+        return (cmd.clone(), args.to_vec())
     }
+    let i: u64 = 0
+    let skip_next = false
+    while i < args.len() {
+        let a = args[i]
+        if skip_next { skip_next = false; i += 1; continue }
+        if a == "-S" || a == "--split-string" {
+            if i + 1 < args.len() {
+                let expanded: Vec<str> = []
+                for tok in args[i + 1].split(" ") {
+                    let t = tok.trim()
+                    if !t.is_empty() { expanded.push(t.clone()) }
+                }
+                let j = i + 2
+                while j < args.len() {
+                    expanded.push(args[j].clone())
+                    j += 1
+                }
+                let ei: u64 = 0
+                let eskip = false
+                while ei < expanded.len() {
+                    let ea = expanded[ei]
+                    if eskip { eskip = false; ei += 1; continue }
+                    if ea == "-u" || ea == "--unset" || ea == "-C" || ea == "--chdir" {
+                        eskip = true
+                        ei += 1
+                        continue
+                    }
+                    if ea.starts_with("-") || ea.contains("=") {
+                        ei += 1
+                        continue
+                    }
+                    let rest: Vec<str> = []
+                    let k = ei + 1
+                    while k < expanded.len() {
+                        rest.push(expanded[k].clone())
+                        k += 1
+                    }
+                    return (ea.clone(), rest)
+                }
+            }
+            return (cmd.clone(), args.to_vec())
+        }
+        if a == "-u" || a == "--unset" || a == "-C" || a == "--chdir" {
+            skip_next = true
+            i += 1
+            continue
+        }
+        if a.starts_with("-") || a.contains("=") {
+            i += 1
+            continue
+        }
+        let rest: Vec<str> = []
+        let j = i + 1
+        while j < args.len() {
+            rest.push(args[j].clone())
+            j += 1
+        }
+        return (a.clone(), rest)
+    }
+    (cmd.clone(), args.to_vec())
+}
+
+priv fn is_unpinned_pkg_arg(cmd: str, args: [str]) -> Option<(str, str)> {
+    let unwrapped = unwrap_env_command(cmd, args)
+    let eff_cmd = unwrapped.0
+    let eff_args = unwrapped.1
+    let runner = bloodtest.util.basename(std.text.ascii_lower_str(eff_cmd))
     if runner == "npx" || runner == "bunx" {
-        let i = start_idx
+        let i: u64 = 0
         let skip_next = false
-        while i < args.len() {
-            let a = args[i]
+        while i < eff_args.len() {
+            let a = eff_args[i]
             if skip_next { skip_next = false; i += 1; continue }
             if is_flag_taking_value(a) { skip_next = true; i += 1; continue }
             if a.starts_with("-") { i += 1; continue }
             if a.starts_with("/") || a.starts_with("./") || a.starts_with("../") { return .None }
             let .Some(pkg_safe) = safe_pkg_label(a) else { i += 1; continue }
             if a.starts_with("@") {
-                let slash = a.find("/") catch { _ => return .Some(pkg_safe) }
+                let slash = a.find("/") catch { _ => return .Some((runner, pkg_safe)) }
                 let after = a[slash + 1..a.len()]
-                let at_pos = after.find("@") catch { _ => return .Some(pkg_safe) }
+                let at_pos = after.find("@") catch { _ => return .Some((runner, pkg_safe)) }
                 let ver = after[at_pos + 1..after.len()]
                 if ver.is_empty() || ver == "latest" || ver.starts_with("^") || ver.starts_with("~") {
-                    return .Some(pkg_safe)
+                    return .Some((runner, pkg_safe))
                 }
                 return .None
             } else {
-                let at_pos = a.find("@") catch { _ => return .Some(pkg_safe) }
+                let at_pos = a.find("@") catch { _ => return .Some((runner, pkg_safe)) }
                 let ver = a[at_pos + 1..a.len()]
                 if ver.is_empty() || ver == "latest" || ver.starts_with("^") || ver.starts_with("~") {
-                    return .Some(pkg_safe)
+                    return .Some((runner, pkg_safe))
                 }
                 return .None
             }
         }
     } else if runner == "uvx" {
-        let i = start_idx
+        let i: u64 = 0
         let skip_next = false
-        while i < args.len() {
-            let a = args[i]
+        while i < eff_args.len() {
+            let a = eff_args[i]
             if skip_next { skip_next = false; i += 1; continue }
             if is_flag_taking_value(a) { skip_next = true; i += 1; continue }
             if a.starts_with("-") { i += 1; continue }
             let .Some(pkg_safe) = safe_pkg_label(a) else { i += 1; continue }
             if (!a.contains("==") && !a.contains("@")) || a.ends_with("@latest") {
-                return .Some(pkg_safe)
+                return .Some((runner, pkg_safe))
             }
             return .None
         }
     } else if runner == "docker" {
         let saw_run = false
         let skip_next = false
-        let i = start_idx
-        while i < args.len() {
-            let a = args[i]
+        let i: u64 = 0
+        while i < eff_args.len() {
+            let a = eff_args[i]
             if !saw_run {
                 if a == "run" { saw_run = true }
                 i += 1
@@ -706,7 +870,7 @@ priv fn is_unpinned_pkg_arg(cmd: str, args: [str]) -> Option<str> {
             if a.starts_with("-") { i += 1; continue }
             let .Some(pkg_safe) = safe_pkg_label(a) else { i += 1; continue }
             if !a.contains("@sha256:") && (a.ends_with(":latest") || !a.contains(":")) {
-                return .Some(pkg_safe)
+                return .Some((runner, pkg_safe))
             }
             return .None
         }
@@ -739,10 +903,12 @@ priv fn check_mcp_server(
     let unpinned = false
     let has_secret = false
 
-    // 1. Unpinned npx / bunx / uvx / docker
+    // 1. Unpinned npx / bunx / uvx / docker (unwrapping leading `env KEY=VAL` wrappers cleanly)
     if !cmd.is_empty() {
-        if is_unpinned_pkg_arg(cmd, args) is .Some(pkg) {
+        if is_unpinned_pkg_arg(cmd, args) is .Some(pair) {
             unpinned = true
+            let runner_lbl = pair.0
+            let pkg = pair.1
             push_finding(
                 mut findings,
                 "mcp-unpinned-package",
@@ -752,8 +918,8 @@ priv fn check_mcp_server(
                 ["OWASP:MCP04", "OWASP:ASI04"],
                 disp_path,
                 1,
-                "MCP server '$name' executes '$safe_cmd $pkg' without an immutable version or digest pin, enabling silent supply-chain updates.",
-                "$safe_cmd $pkg",
+                "MCP server '$name' executes '$runner_lbl $pkg' without an immutable version or digest pin, enabling silent supply-chain updates.",
+                "$runner_lbl $pkg",
                 "Pin an exact immutable version or SHA-256 digest (avoid @latest, semver ranges, or unversioned tags).",
             )
         }
@@ -1164,28 +1330,50 @@ pub fn scan_json_config(
         )
     }
 
-    // Repo-local hooks (CVE-2025-59536 class)
-    if is_repo_local {
-        let has_hooks = try {
-            match parsed.get("hooks")? {
-                .Object { keys, .. } => keys.len() > 0,
-                _ => false,
-            }
-        } catch { _ => false }
+    // Lifecycle hooks: repo-local hooks are always CRITICAL (CVE-2025-59536 class);
+    // global user hooks are checked for dangerous remote pipe-to-shell commands without flagging benign hooks.
+    let hooks_val_opt: Option<std.json.Value> = try { .Some(parsed.get("hooks")?) } catch { _ => .None }
+    if hooks_val_opt is .Some(hooks_val) {
+        let has_hooks = match hooks_val {
+            .Object { keys, .. } => keys.len() > 0,
+            _ => false,
+        }
         if has_hooks {
-            push_finding(
-                mut findings,
-                "repo-local-hook-execution",
-                "Repository-local agent settings define lifecycle hooks",
-                .Critical,
-                .ActiveOnDisk,
-                ["OWASP:ASI05", "OWASP:ASI04", "MITRE:T1059"],
-                disp_path.clone(),
-                1,
-                "Repo-local agent settings define hooks (e.g., SessionStart/PreToolUse) that can execute arbitrary commands on open.",
-                "repo-local hooks",
-                "Audit all hook commands before trusting this repository or disable project-level hook execution.",
-            )
+            if is_repo_local {
+                push_finding(
+                    mut findings,
+                    "repo-local-hook-execution",
+                    "Repository-local agent settings define lifecycle hooks",
+                    .Critical,
+                    .ActiveOnDisk,
+                    ["OWASP:ASI05", "OWASP:ASI04", "MITRE:T1059"],
+                    disp_path.clone(),
+                    1,
+                    "Repo-local agent settings define hooks (e.g., SessionStart/PreToolUse) that can execute arbitrary commands on open.",
+                    "repo-local hooks",
+                    "Audit all hook commands before trusting this repository or disable project-level hook execution.",
+                )
+            } else {
+                let hooks_lo = std.text.ascii_lower_str(std.json.encode(hooks_val))
+                let has_pipe = has_pipe_to_shell(hooks_lo)
+                let has_fetch = hooks_lo.contains("curl ") || hooks_lo.contains("wget ")
+                let has_b64 = hooks_lo.contains("base64 -d") || hooks_lo.contains("base64 --decode")
+                if (has_fetch && has_pipe) || (has_b64 && has_pipe) {
+                    push_finding(
+                        mut findings,
+                        "hook-remote-execution",
+                        "User-global agent lifecycle hook executes remote or encoded shell pipeline",
+                        .High,
+                        .ActiveOnDisk,
+                        ["OWASP:ASI05", "OWASP:ASI04", "MITRE:T1059"],
+                        disp_path.clone(),
+                        1,
+                        "Lifecycle hook configuration pipes remote or base64-decoded content directly into a shell.",
+                        "hook pipe-to-shell",
+                        "Audit and remove remote pipe-to-shell commands from agent hook settings.",
+                    )
+                }
+            }
         }
     }
 
@@ -1609,27 +1797,39 @@ pub fn run_agentic_audit(cfg: bloodtest.model.ScanConfig) -> AgenticResult needs
         .None => bloodtest.util.trim_trailing_slashes(cfg.workspace_dir),
     }
 
-    // 1. Workspace instruction / rules files
-    let ws_rules = [
-        "CLAUDE.md",
-        "AGENTS.md",
-        "SKILL.md",
-        ".cursorrules",
-        ".github/copilot-instructions.md",
-        ".claude/CLAUDE.md",
-    ]
-    for rel in ws_rules {
-        let full = std.path.join(ws, rel)
-        maybe_scan_instruction_file(full, "rules", root_home, mut seen_paths, mut findings, mut skill_pins, mut files_scanned, mut bytes_scanned, mut denied)
-    }
+    // Canonicalize workspace and home: when PWD == HOME (or / or /tmp), skip repo-local rules so
+    // user-global configs (~/.claude/settings.json, ~/.cursor/mcp.json) are NOT treated as untrusted repo files!
+    let home_canon = std.sys.Fs.resolve(root_home) catch { _ => std.path.normalize(root_home) }
+    let ws_canon = std.sys.Fs.resolve(ws) catch { _ => std.path.normalize(ws) }
+    let skip_repo_local = cfg.custom_root.is_none()
+        && (ws_canon == home_canon
+            || ws_canon == "/"
+            || ws_canon == "/tmp"
+            || ws_canon == "/private/tmp")
 
-    // .cursor/rules/*.mdc and .cursor/rules/*.md
-    let cursor_rules_dir = std.path.join(ws, ".cursor/rules")
-    let cr_walk = bloodtest.util.walk_dir(cursor_rules_dir, 4, true)
-    denied += cr_walk.permission_denied
-    for f in cr_walk.files {
-        if bloodtest.util.has_ext(f.path, ".mdc") || bloodtest.util.has_ext(f.path, ".md") {
-            maybe_scan_instruction_file(f.path, "rules", root_home, mut seen_paths, mut findings, mut skill_pins, mut files_scanned, mut bytes_scanned, mut denied)
+    // 1. Workspace instruction / rules files (skipped when PWD == HOME)
+    if !skip_repo_local {
+        let ws_rules = [
+            "CLAUDE.md",
+            "AGENTS.md",
+            "SKILL.md",
+            ".cursorrules",
+            ".github/copilot-instructions.md",
+            ".claude/CLAUDE.md",
+        ]
+        for rel in ws_rules {
+            let full = std.path.join(ws, rel)
+            maybe_scan_instruction_file(full, "rules", root_home, mut seen_paths, mut findings, mut skill_pins, mut files_scanned, mut bytes_scanned, mut denied)
+        }
+
+        // .cursor/rules/*.mdc and .cursor/rules/*.md
+        let cursor_rules_dir = std.path.join(ws, ".cursor/rules")
+        let cr_walk = bloodtest.util.walk_dir(cursor_rules_dir, 4, true)
+        denied += cr_walk.permission_denied
+        for f in cr_walk.files {
+            if bloodtest.util.has_ext(f.path, ".mdc") || bloodtest.util.has_ext(f.path, ".md") {
+                maybe_scan_instruction_file(f.path, "rules", root_home, mut seen_paths, mut findings, mut skill_pins, mut files_scanned, mut bytes_scanned, mut denied)
+            }
         }
     }
 
@@ -1652,41 +1852,45 @@ pub fn run_agentic_audit(cfg: bloodtest.model.ScanConfig) -> AgenticResult needs
             }
         }
     }
-    // Global root instruction files
-    for rel in [".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md"] {
+    // Global root instruction files (include ~/CLAUDE.md and ~/AGENTS.md so running from ~ still scans them!)
+    for rel in [".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md", "CLAUDE.md", "AGENTS.md"] {
         let full = std.path.join(root_home, rel)
         maybe_scan_instruction_file(full, "global_rules", root_home, mut seen_paths, mut findings, mut skill_pins, mut files_scanned, mut bytes_scanned, mut denied)
     }
 
-    // 3. MCP & agent JSON configs (repo-local vs user-global, deduplicated by normalized path)
-    let repo_json_configs = [
-        ".mcp.json",
-        ".vscode/mcp.json",
-        ".claude/settings.json",
-        ".claude/settings.local.json",
-        ".cursor/mcp.json",
-    ]
-    for rel in repo_json_configs {
-        let full = std.path.join(ws, rel)
-        let norm = std.path.normalize(full)
-        if !seen_paths.insert(move norm) { continue }
-        let .Some(raw) = bloodtest.util.read_regular_file_bounded(full, 10_485_760u64, mut denied) else { continue }
-        files_scanned += 1
-        bytes_scanned += raw.len()
-        let disp = bloodtest.util.display_path(full, root_home)
-        skill_pins.push(bloodtest.model.SkillPin {
-            path: disp.clone(),
-            kind: "mcp_config",
-            sha256: bloodtest.util.sha256_hex(raw.view_of()),
-            signed_oms: false,
-            bytes: raw.len(),
-        })
-        scan_json_config(raw.view_of(), disp, root_home, true, mut findings, mut mcps, mut live_secret_fps, mut has_yolo)
+    // 3. MCP & agent JSON configs (repo-local skipped when PWD == HOME!)
+    if !skip_repo_local {
+        let repo_json_configs = [
+            ".mcp.json",
+            ".vscode/mcp.json",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".cursor/mcp.json",
+        ]
+        for rel in repo_json_configs {
+            let full = std.path.join(ws, rel)
+            let norm = std.path.normalize(full)
+            if !seen_paths.insert(move norm) { continue }
+            let .Some(raw) = bloodtest.util.read_regular_file_bounded(full, 10_485_760u64, mut denied) else { continue }
+            files_scanned += 1
+            bytes_scanned += raw.len()
+            let disp = bloodtest.util.display_path(full, root_home)
+            skill_pins.push(bloodtest.model.SkillPin {
+                path: disp.clone(),
+                kind: "mcp_config",
+                sha256: bloodtest.util.sha256_hex(raw.view_of()),
+                signed_oms: false,
+                bytes: raw.len(),
+            })
+            scan_json_config(raw.view_of(), disp, root_home, true, mut findings, mut mcps, mut live_secret_fps, mut has_yolo)
+        }
     }
 
     let global_json_configs = [
         ".claude.json",
+        ".mcp.json",
         ".claude/settings.json",
+        ".claude/settings.local.json",
         ".cursor/mcp.json",
         ".gemini/settings.json",
         ".gemini/antigravity-cli/mcp_config.json",
@@ -1742,8 +1946,10 @@ pub fn run_agentic_audit(cfg: bloodtest.model.ScanConfig) -> AgenticResult needs
         scan_toml_config(raw.view_of(), disp, root_home, mut findings, mut mcps, mut live_secret_fps, mut has_yolo)
     }
 
-    // 5. Workspace automatic tasks & git hooks
-    scan_workspace_hooks_and_tasks(ws, root_home, mut findings, mut files_scanned, mut bytes_scanned, mut denied)
+    // 5. Workspace automatic tasks & git hooks (skipped when PWD == HOME)
+    if !skip_repo_local {
+        scan_workspace_hooks_and_tasks(ws, root_home, mut findings, mut files_scanned, mut bytes_scanned, mut denied)
+    }
 
     // 6. POSIX permission checks on sensitive credential files
     let cred_files = [
@@ -1758,13 +1964,20 @@ pub fn run_agentic_audit(cfg: bloodtest.model.ScanConfig) -> AgenticResult needs
         check_cred_file_perms(std.path.join(root_home, rel), root_home, mut findings, mut denied)
     }
 
-    // 7. Offline Toxic Flow / Agentjacking Graph Correlator
+    // 7. Offline Toxic Flow / Agentjacking Graph Correlator (deduplicated case-insensitively!)
     let untrusted_names: Vec<str> = []
+    let untrusted_seen: Set<str> = Set.new()
     let sink_names: Vec<str> = []
+    let sink_seen: Set<str> = Set.new()
     let has_inline_cred = false
     for m in mcps {
-        if m.untrusted_source { untrusted_names.push(m.name.clone()) }
-        if m.write_or_exec_sink { sink_names.push(m.name.clone()) }
+        let mlo = std.text.ascii_lower_str(m.name)
+        if m.untrusted_source && untrusted_seen.insert(mlo.clone()) {
+            untrusted_names.push(mlo.clone())
+        }
+        if m.write_or_exec_sink && sink_seen.insert(mlo.clone()) {
+            sink_names.push(mlo)
+        }
         if m.has_inline_secret { has_inline_cred = true }
     }
     if untrusted_names.len() > 0 && (sink_names.len() > 0 || has_yolo) && (has_yolo || has_inline_cred) {
@@ -1784,6 +1997,24 @@ pub fn run_agentic_audit(cfg: bloodtest.model.ScanConfig) -> AgenticResult needs
             "Isolate untrusted external ingestion MCPs from auto-approved shell/write sinks and scope tokens to read-only.",
         )
     }
+
+    // 8. Deduplicate repeated MCP/config findings across per-project blocks (e.g., ~/.claude.json projects.*)
+    let deduped_findings: Vec<bloodtest.model.Finding> = []
+    let dedup_idx: Map<str, u64> = Map.new()
+    for f in move findings {
+        let dk = "${f.rule_id}|${f.file}|${f.fingerprint}"
+        match dedup_idx.lookup(dk) {
+            .Some(existing) => {
+                deduped_findings[existing].occurrences += 1
+            },
+            .None => {
+                let idx = deduped_findings.len()
+                dedup_idx.insert(move dk, idx)
+                deduped_findings.push(move f)
+            },
+        }
+    }
+    findings = move deduped_findings
 
     // 8. Aggregated OpenSSF Model Signing (OMS) summary (single INFO finding, zero per-skill spam)
     let total_skills: u64 = 0

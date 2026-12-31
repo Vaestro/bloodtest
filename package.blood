@@ -1,6 +1,6 @@
 Package {
     name: "bloodtest"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "bloodtest.main"
-    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Scheduler]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler]
 }

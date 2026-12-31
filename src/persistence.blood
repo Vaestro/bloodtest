@@ -429,148 +429,28 @@ pub fn check_opt_out_matrix(root_home: str, is_custom_root: bool) -> Vec<bloodte
     rows
 }
 
-/// Opt-in non-root CIS macOS posture checks. ONLY invoked when --posture is passed.
-pub fn run_macos_posture_checks() -> Vec<bloodtest.model.PostureCheck> needs { std.sys.Process } {
-    let checks: Vec<bloodtest.model.PostureCheck> = []
-
-    // 1. SIP: csrutil status
-    let sip_cmd = std.sys.Command {
-        program: "/usr/bin/csrutil",
-        args: ["status"],
-        cwd: "",
-        env: Option.Some([]),
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: 3_000_000_000u64,
-    }
-    let sip_res = try std.sys.Process.run_status(sip_cmd)
-    match sip_res {
-        .Ok(o) => {
-            let lo = std.text.ascii_lower_str(o.stdout)
-            let ok = lo.contains("enabled")
-            checks.push(bloodtest.model.PostureCheck {
-                check_id: "CIS-MACOS-SIP",
-                control: "System Integrity Protection (csrutil)",
-                status: if ok { "PASS" } else { "WARN" },
-                detail: o.stdout.trim(),
-            })
+/// Manual non-root CIS macOS posture commands (zero subprocesses spawned; .Process capability removed!).
+pub fn manual_macos_posture_hints() -> Vec<bloodtest.model.PostureCheck> {
+    [
+        bloodtest.model.PostureCheck {
+            check_id: "CIS-MACOS-5.1.2",
+            control: "System Integrity Protection",
+            status: "RUN_MANUALLY",
+            detail: "Run in your shell: /usr/bin/csrutil status",
         },
-        .Err(_) => {
-            checks.push(bloodtest.model.PostureCheck {
-                check_id: "CIS-MACOS-SIP",
-                control: "System Integrity Protection (csrutil)",
-                status: "UNAVAILABLE",
-                detail: "csrutil not available on this OS",
-            })
+        bloodtest.model.PostureCheck {
+            check_id: "CIS-MACOS-2.6.5",
+            control: "Gatekeeper",
+            status: "RUN_MANUALLY",
+            detail: "Run in your shell: /usr/sbin/spctl --status",
         },
-    }
-
-    // 2. Gatekeeper: spctl --status
-    let gk_cmd = std.sys.Command {
-        program: "/usr/sbin/spctl",
-        args: ["--status"],
-        cwd: "",
-        env: Option.Some([]),
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: 3_000_000_000u64,
-    }
-    let gk_res = try std.sys.Process.run_status(gk_cmd)
-    match gk_res {
-        .Ok(o) => {
-            let combined = "${o.stdout} ${o.stderr}".trim()
-            let lo = std.text.ascii_lower_str(combined)
-            let ok = lo.contains("assessments enabled")
-            checks.push(bloodtest.model.PostureCheck {
-                check_id: "CIS-MACOS-2.6.5",
-                control: "Gatekeeper (spctl)",
-                status: if ok { "PASS" } else { "WARN" },
-                detail: combined,
-            })
+        bloodtest.model.PostureCheck {
+            check_id: "CIS-MACOS-2.2.1/2",
+            control: "Application Firewall & Stealth Mode",
+            status: "RUN_MANUALLY",
+            detail: "Run in your shell: /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate --getstealthmode",
         },
-        .Err(_) => {
-            checks.push(bloodtest.model.PostureCheck {
-                check_id: "CIS-MACOS-2.6.5",
-                control: "Gatekeeper (spctl)",
-                status: "UNAVAILABLE",
-                detail: "spctl not available on this OS",
-            })
-        },
-    }
-
-    // 3. Application Firewall: socketfilterfw --getglobalstate
-    let fw_cmd = std.sys.Command {
-        program: "/usr/libexec/ApplicationFirewall/socketfilterfw",
-        args: ["--getglobalstate"],
-        cwd: "",
-        env: Option.Some([]),
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: 3_000_000_000u64,
-    }
-    let fw_res = try std.sys.Process.run_status(fw_cmd)
-    match fw_res {
-        .Ok(o) => {
-            let lo = std.text.ascii_lower_str(o.stdout)
-            let ok = lo.contains("enabled")
-            checks.push(bloodtest.model.PostureCheck {
-                check_id: "CIS-MACOS-2.2.1",
-                control: "Application Firewall",
-                status: if ok { "PASS" } else { "WARN" },
-                detail: o.stdout.trim(),
-            })
-        },
-        .Err(_) => {
-            checks.push(bloodtest.model.PostureCheck {
-                check_id: "CIS-MACOS-2.2.1",
-                control: "Application Firewall",
-                status: "UNAVAILABLE",
-                detail: "socketfilterfw not available on this OS",
-            })
-        },
-    }
-
-    // 4. Stealth Mode: socketfilterfw --getstealthmode
-    let st_cmd = std.sys.Command {
-        program: "/usr/libexec/ApplicationFirewall/socketfilterfw",
-        args: ["--getstealthmode"],
-        cwd: "",
-        env: Option.Some([]),
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: 3_000_000_000u64,
-    }
-    let st_res = try std.sys.Process.run_status(st_cmd)
-    match st_res {
-        .Ok(o) => {
-            let lo = std.text.ascii_lower_str(o.stdout)
-            let ok = lo.contains("enabled")
-            checks.push(bloodtest.model.PostureCheck {
-                check_id: "CIS-MACOS-2.2.2",
-                control: "Firewall Stealth Mode",
-                status: if ok { "PASS" } else { "WARN" },
-                detail: o.stdout.trim(),
-            })
-        },
-        .Err(_) => {
-            checks.push(bloodtest.model.PostureCheck {
-                check_id: "CIS-MACOS-2.2.2",
-                control: "Firewall Stealth Mode",
-                status: "UNAVAILABLE",
-                detail: "socketfilterfw not available on this OS",
-            })
-        },
-    }
-
-    // Explicit privilege/TCC-gated items (never fake pass/fail)
-    checks.push(bloodtest.model.PostureCheck {
-        check_id: "CIS-MACOS-TCC",
-        control: "TCC.db / FileVault / BTM / Crontab",
-        status: "unverified_permission_denied",
-        detail: "Requires Full Disk Access or root privileges; skipped in non-root read-only mode",
-    })
-
-    checks
+    ]
 }
 
 /// Run Pillar 3 (agent-targeting workstation persistence & telemetry opt-out matrix) via pure file reads.

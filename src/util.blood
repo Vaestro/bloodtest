@@ -210,34 +210,56 @@ pub enum JwtKind {
     SignedJwt,
 }
 
-pub fn classify_jwt(tok: [u8]) -> JwtKind {
+@derive(Copy, Eq, Show)
+pub struct JwtInfo {
+    pub kind: JwtKind,
+    pub expired: bool,
+    pub exp_unix: i64,
+}
+
+pub fn classify_jwt_with_time(tok: [u8], now_unix: i64) -> JwtInfo {
+    let invalid = JwtInfo { kind: .Invalid, expired: false, exp_unix: 0 }
     // Must have exactly 2 dots separating 3 non-empty Base64URL segments
     let dot1 = std.bytes.find_byte(tok, 0, tok.len(), '.')
-    if dot1 == tok.len() || dot1 < 8 { return .Invalid }
+    if dot1 == tok.len() || dot1 < 8 { return invalid }
     let dot2 = std.bytes.find_byte(tok, dot1 + 1, tok.len(), '.')
-    if dot2 == tok.len() || dot2 <= dot1 + 8 { return .Invalid }
+    if dot2 == tok.len() || dot2 <= dot1 + 8 { return invalid }
     let sig_len = tok.len() - (dot2 + 1)
-    if sig_len < 16 { return .Invalid }
+    if sig_len < 16 { return invalid }
     // Reject extra dots
-    if std.bytes.find_byte(tok, dot2 + 1, tok.len(), '.') != tok.len() { return .Invalid }
+    if std.bytes.find_byte(tok, dot2 + 1, tok.len(), '.') != tok.len() { return invalid }
 
-    let hdr_bytes = std.enc.base64_decode_vec(tok[0..dot1], std.enc.Base64.UrlNoPad) catch { _ => return .Invalid }
-    let pay_bytes = std.enc.base64_decode_vec(tok[dot1 + 1..dot2], std.enc.Base64.UrlNoPad) catch { _ => return .Invalid }
+    let hdr_bytes = std.enc.base64_decode_vec(tok[0..dot1], std.enc.Base64.UrlNoPad) catch { _ => return invalid }
+    let pay_bytes = std.enc.base64_decode_vec(tok[dot1 + 1..dot2], std.enc.Base64.UrlNoPad) catch { _ => return invalid }
 
-    let hdr_str = std.text.from_utf8_slice(hdr_bytes.view_of()) catch { _ => return .Invalid }
-    let pay_str = std.text.from_utf8_slice(pay_bytes.view_of()) catch { _ => return .Invalid }
+    let hdr_str = std.text.from_utf8_slice(hdr_bytes.view_of()) catch { _ => return invalid }
+    let pay_str = std.text.from_utf8_slice(pay_bytes.view_of()) catch { _ => return invalid }
 
-    let hdr_val = std.json.Value.parse(hdr_str) catch { _ => return .Invalid }
-    let pay_val = std.json.Value.parse(pay_str) catch { _ => return .Invalid }
+    let hdr_val = std.json.Value.parse(hdr_str) catch { _ => return invalid }
+    let pay_val = std.json.Value.parse(pay_str) catch { _ => return invalid }
 
-    let alg_val = hdr_val.get("alg") catch { _ => return .Invalid }
+    let alg_val = hdr_val.get("alg") catch { _ => return invalid }
     let alg_str = match alg_val {
         .Str { value } => std.text.ascii_lower_str(value),
-        _ => return .Invalid,
+        _ => return invalid,
     }
     if alg_str.is_empty() || alg_str == "none" {
-        return .AlgNone
+        return JwtInfo { kind: .AlgNone, expired: false, exp_unix: 0 }
     }
+
+    // Offline exp claim decode (numeric Unix timestamp in seconds)
+    let exp_unix: i64 = try {
+        match pay_val.get("exp")? {
+            .Number { value } => {
+                // Handle integer or fractional seconds (strip after '.')
+                let t = value.text
+                let dot = t.find(".") catch { _ => t.len() }
+                std.num.parse_i64(t[0..dot]) catch { _ => 0i64 }
+            },
+            _ => 0i64,
+        }
+    } catch { _ => 0i64 }
+    let expired = exp_unix > 0i64 && now_unix > 0i64 && exp_unix < now_unix
 
     // Check Supabase-style role claim
     let role_opt: Option<str> = try {
@@ -265,16 +287,20 @@ pub fn classify_jwt(tok: [u8]) -> JwtKind {
     match role_opt {
         .Some(role) => {
             if role == "service_role" {
-                return .SupabaseServiceRole
+                return JwtInfo { kind: .SupabaseServiceRole, expired, exp_unix }
             }
             if role == "anon" && is_supabase {
-                return .SupabaseAnon
+                return JwtInfo { kind: .SupabaseAnon, expired, exp_unix }
             }
         },
         .None => {},
     }
 
-    .SignedJwt
+    JwtInfo { kind: .SignedJwt, expired, exp_unix }
+}
+
+pub fn classify_jwt(tok: [u8]) -> JwtKind {
+    classify_jwt_with_time(tok, 0i64).kind
 }
 
 pub fn is_placeholder_token(s: str) -> bool {

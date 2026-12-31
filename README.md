@@ -20,14 +20,13 @@ This tool reads the files where your secrets and desktop caches live, so you sho
 [`package.blood`](package.blood) declares every host capability the package may use:
 
 ```text
-caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Scheduler]
+caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler]
 ```
 
 - **No network capability declared:** `.Net` is absent, so the Blood compiler rejects any `Net` or `Host` provider at compile time.
-- **Zero subprocesses in the default scan:** `run_scan_core` / `run_scan_full` requires only `{ std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks }`.
+- **No process-spawn capability declared:** `.Process` is absent, so the Blood compiler rejects any subprocess execution anywhere in the binary.
 - **Why `.Env` is listed:** reads `$HOME`, `$PWD`, `NO_COLOR`, and telemetry opt-out variables.
 - **Why `.Scheduler` is listed:** runs Blood's `PoolTasks` multi-threaded work-stealing pool across CPU cores.
-- **Why `.Process` is listed:** used strictly by the opt-in `--posture` flag, which runs three fixed macOS absolute paths with an empty environment (`/usr/bin/csrutil status`, `/usr/sbin/spctl --status`, and `/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate/--getstealthmode`). Because `.Process` is in the manifest, the no-network guarantee for default scans rests on `run_scan_full`'s effect signature and the OS check below.
 
 The manifest does not prove that the scan is read-only, because `.Fs` covers the filesystem in general. Check 3 enforces read-only behavior at the OS layer.
 
@@ -40,8 +39,8 @@ BIN="$(command -v bloodtest || echo ./bloodtest)"
 otool -L "$BIN"
 # /usr/lib/libSystem.B.dylib only (no CFNetwork, libcurl, Security, or TLS libs)
 
-nm -u "$BIN" | grep -E 'socket|connect|getaddrinfo|bind|listen|accept|sendto|recvfrom|CFNetwork|curl'
-# (zero matches)
+nm -u "$BIN" | grep -iE 'socket|connect|getaddrinfo|bind|listen|accept|sendto|recvfrom|CFNetwork|curl|posix_spawn|execve|popen|system'
+# (zero matches: zero networking AND zero process-spawning symbols)
 ```
 
 **Linux:**
@@ -49,7 +48,7 @@ nm -u "$BIN" | grep -E 'socket|connect|getaddrinfo|bind|listen|accept|sendto|rec
 ```sh
 BIN="$(command -v bloodtest || echo ./bloodtest)"
 readelf -d "$BIN" | grep NEEDED
-nm -D --undefined-only "$BIN" | grep -E '\b(socket|connect|getaddrinfo|bind|listen|accept|sendto|recvfrom|curl)\b'
+nm -D --undefined-only "$BIN" | grep -iE '\b(socket|connect|getaddrinfo|bind|listen|accept|sendto|recvfrom|curl|posix_spawn|execve|popen|system)\b'
 # (zero matches)
 ```
 
@@ -64,7 +63,7 @@ BIN="$(command -v bloodtest || echo ./bloodtest)"
 sandbox-exec -p '(version 1)(allow default)(deny network*)(deny process-fork)(deny file-write*)(allow file-write* (literal "/dev/stdout")(literal "/dev/stderr")(literal "/dev/null"))' "$BIN"
 ```
 
-Note: Apple marks `sandbox-exec` as deprecated, and `(allow default)` still permits Mach/XPC lookups, so treat this as a practical OS-enforced check rather than a formal proof. Opt-in write flags (`--export-evidence`, `--draft-dsar`) and `--posture` require writes/spawns and will be blocked by this profile.
+Note: Apple marks `sandbox-exec` as deprecated, and `(allow default)` still permits Mach/XPC lookups, so treat this as a practical OS-enforced check rather than a formal proof. Opt-in write flags (`--export-evidence`, `--draft-dsar`) require writes and are blocked by this profile.
 
 **Linux (network namespace isolation + read-only filesystem via bubblewrap):**
 
@@ -85,18 +84,20 @@ There is no remote pipe-to-shell installer. Our own scanner flags that pattern.
 
 ### Prebuilt macOS arm64 release tarball
 
-Download `bloodtest-v0.2.0-darwin-arm64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Vaestro/bloodtest/releases/tag/v0.2.0), verify integrity before extracting:
+Download `bloodtest-v0.2.1-darwin-arm64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Vaestro/bloodtest/releases/tag/v0.2.1), verify integrity before extracting:
 
 ```sh
+curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.1/bloodtest-v0.2.1-darwin-arm64.tar.gz
+curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.1/SHA256SUMS.txt
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf bloodtest-v0.2.0-darwin-arm64.tar.gz
+tar -xzf bloodtest-v0.2.1-darwin-arm64.tar.gz
 ```
 
-Note: `SHA256SUMS.txt` verifies download integrity, not signing identity; prebuilt v0.2.0 binaries are not Developer ID signed or notarized. A ready-to-tap Homebrew formula pointing at the v0.2.0 release tarball and its verified SHA-256 is in [`Formula/bloodtest.rb`](Formula/bloodtest.rb).
+Note: `SHA256SUMS.txt` verifies download integrity, not signing identity; prebuilt v0.2.1 binaries are not Developer ID signed or notarized. If you download the tarball in a web browser on macOS, Gatekeeper attaches a quarantine attribute; inspect the binary first (Check 2 above) and clear quarantine with `xattr -d com.apple.quarantine ./bloodtest` if needed (CLI downloads via `curl` do not set quarantine). A ready-to-tap Homebrew formula pointing at the v0.2.1 release tarball and its verified SHA-256 is in [`Formula/bloodtest.rb`](Formula/bloodtest.rb).
 
 ### Build from source
 
-Requires [Blood](https://github.com/blood-lang/blood) `v0.0.28` and Clang 16+:
+Requires [Blood](https://github.com/anomalyco/blood) `v0.0.28` and Clang 16+:
 
 ```sh
 git clone https://github.com/Vaestro/bloodtest
@@ -116,8 +117,8 @@ This excerpt comes from the synthetic 500 MB + desktop benchmark corpus (`benchm
 
 ```text
 ========================================================================
-  BLOODTEST v0.2.0  |  Zero-Network AI Stack Security Audit
-  Mode: No Net capability declared  |  Default scan: 0 subprocesses
+  BLOODTEST v0.2.1  |  Zero-Network AI Stack Security Audit
+  Mode: No Net / No Process capabilities declared  |  Read-Only (0 subprocesses)
 ========================================================================
 
   SUMMARY
@@ -194,7 +195,7 @@ Each finding has two independent ratings.
 | `--export-evidence <dir>` | Opt-in: copy matched raw cache/LevelDB artifacts into an empty new directory (`0700`) with single-pass `SHA256SUMS.txt`, redacted `report.json`, `.gitignore`, and `README_SENSITIVE.txt`. Warning: files inside `raw/` are unredacted copies that can contain full URLs, cookies, and multi-origin Local Storage session tokens; never commit or share `raw/`. |
 | `--draft-dsar <dir>` | Opt-in: 100% offline template generator (informational templates, not legal advice) producing GDPR (Art. 15/17/18/21 requests + Art. 77 supervisory-authority notice + ePrivacy Art. 5(3)) and CCPA/CPRA (§ 1798.105/110/120) drafts from observed `CONFIRMED_TRANSMITTED` beacons, with titles kept redacted |
 | `--diff <prev.json>` | Detect SHA-256 skill/MCP changes, added/removed MCPs, and new/resolved findings against a prior JSON baseline (supports v0.1 and v0.2 baselines) |
-| `--posture` | Run opt-in non-root CIS macOS checks (spawns `csrutil`, `spctl`, `socketfilterfw` with empty env) |
+| `--posture` | Print the 3 manual read-only CIS macOS posture commands to run in your shell (spawns 0 subprocesses) |
 | `--no-transcripts` | Skip multi-GB CLI transcript scanning |
 | `--no-desktop` | Skip Pillar 1 desktop cache, LevelDB, and ASAR forensics |
 | `--all` | Print all findings in terminal scorecard (default caps terminal list at 25; `--json` and `--sarif` always emit all) |
@@ -231,11 +232,21 @@ Fail a CI job on active findings rated high or above:
 ./bloodtest --workspace . --no-transcripts --no-desktop --fail-on high --fail-on-evidence active
 ```
 
+### Optional manual macOS CIS posture checks
+
+Because `bloodtest` declares zero `.Process` capability (and links zero `posix_spawn`/`execve` symbols), host CIS checks are not spawned automatically. Run these three read-only commands directly in your shell (or pass `--posture` to print them):
+
+```sh
+/usr/bin/csrutil status
+/usr/sbin/spctl --status
+/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate --getstealthmode
+```
+
 ## Benchmarks
 
 Reproducible benchmark on a 500 MiB (525.0 MB) synthetic corpus (16 `.jsonl` transcript files + 200 Chromium Simple Cache entries + LevelDB `.ldb` + Electron `app.asar` + 50 skills + 2 MCP configs + 10 LaunchAgents) measured on Apple Silicon macOS (warm page cache, full process wall-clock time via `/usr/bin/time -l`, 1 warm-up + 3 timed runs). All three engines verified 9/9 transcript secret parity.
 
-| | Blood (`bloodtest` v0.2.0) | Rust (`std::thread`, zero crates) | Python 3.14 (single-threaded `re`) |
+| | Blood (`bloodtest` v0.2.1) | Rust (`std::thread`, zero crates) | Python 3.14 (single-threaded `re`) |
 |---|---:|---:|---:|
 | Parallelism | Multi-threaded (`PoolTasks`) | Multi-threaded (`std::thread`) | Single-threaded |
 | Median time | 135.5 ms | 134.2 ms | 49,289.3 ms |
@@ -258,13 +269,13 @@ python3 benchmarks/run_bench.py --mb 500 --runs 3
 
 ## Real-world developer Mac smoke test
 
-We ran `bloodtest` v0.2.0 inside `sandbox-exec` (network and file writes denied) on an active developer MacBook Pro with 12 installed Electron desktop apps. Aggregate redacted counts only:
+We ran `bloodtest` v0.2.1 from `~` inside `sandbox-exec` (network, file writes, and process forks denied) on an active developer MacBook Pro with 12 installed Electron desktop apps. Aggregate redacted counts only:
 
 | Coverage | Result |
 |---|---:|
-| Total files audited across all 4 pillars | 421,265 files (37.5 seconds; ~386 MB/s across cold small files) |
-| Data scanned (transcripts, caches, LevelDB, ASAR, configs) | 14.46 GB (38.01 GB binary/SQLite sniffed and skipped) |
-| Crashes / permission hangs | 0 / 0 |
+| Total files audited across all 4 pillars | 421,509 files (33.7 seconds; ~429 MB/s across cold small files) |
+| Data scanned (transcripts, caches, LevelDB, ASAR, configs) | 14.47 GB (38.01 GB binary/SQLite sniffed and skipped) |
+| Crashes / permission hangs / repo-local hook FPs from `~` | 0 / 0 / 0 |
 
 | Findings | Result |
 |---|---:|
@@ -272,8 +283,8 @@ We ran `bloodtest` v0.2.0 inside `sandbox-exec` (network and file writes denied)
 | Custom `.node` native addons referencing OS input/ID APIs (stock Electron excluded) | 4 |
 | `PRESENT_OR_DORMANT` desktop Local Storage LevelDB telemetry traces | 3 |
 | High-entropy alerts across 12 installed Electron `app.asar` bundles | 0 |
-| Unique format-validated secrets in plaintext CLI transcripts | **185** (1,073 occurrences) |
-| Secrets hardcoded in MCP configs / unpinned MCP packages | 7 / 15 |
+| Plaintext CLI transcript secrets (3 buckets, 185 unique) | **28** static API/cloud/PEM keys, **46** remote DB URIs, **103** active/no-exp JWTs, **8** expired JWTs (`LOW`) |
+| Secrets hardcoded in MCP configs / deduplicated unpinned MCP packages | 7 / 14 |
 | Skills and configs hashed with SHA-256 (`.oms.sig` present) | 270 (0) |
 
 Two important caveats:

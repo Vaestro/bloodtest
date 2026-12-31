@@ -1,9 +1,9 @@
 namespace bloodtest
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.2.1"
 
 priv fn usage_text() -> str {
-    "bloodtest v0.2.0 - Zero-network, read-only security audit for your AI dev stack\n\n"
+    "bloodtest v0.2.1 - Zero-network, zero-subprocess security audit for your AI dev stack\n\n"
 }
 
 priv fn help_text() -> str {
@@ -22,7 +22,7 @@ priv fn help_text() -> str {
     b.push_str("  --show-titles             Opt-in: display decoded private chat/page titles locally\n")
     b.push_str("  --export-evidence <dir>   Copy matched cache/LevelDB artifacts + SHA256SUMS.txt + report.json\n")
     b.push_str("  --draft-dsar <dir>        Generate offline GDPR/ePrivacy/CCPA request drafts from observed beacons\n")
-    b.push_str("  --posture                 Opt-in non-root CIS macOS checks (spawns csrutil/spctl/socketfilterfw)\n")
+    b.push_str("  --posture                 Print manual read-only CIS macOS commands (0 subprocesses spawned)\n")
     b.push_str("  --no-transcripts          Skip multi-GB CLI transcript secret scanning\n")
     b.push_str("  --no-desktop              Skip Pillar 1 desktop/Electron cache, LevelDB, and ASAR forensics\n")
     b.push_str("  --all                     Show all findings in terminal scorecard (default caps at 25)\n")
@@ -154,11 +154,11 @@ pub fn run_scan_full(cfg: bloodtest.model.ScanConfig) -> FullScanOutput needs { 
     for e in move dl.evidence { evidence.push(move e) }
 
     let report = bloodtest.model.Report {
-        schema_version: "0.2.0",
+        schema_version: "0.2.1",
         tool_version: VERSION,
         generated_at: now_str,
         zero_network_mode: true,
-        pure_read_only: !cfg.include_posture && cfg.export_evidence_dir.is_none() && cfg.draft_dsar_dir.is_none(),
+        pure_read_only: cfg.export_evidence_dir.is_none() && cfg.draft_dsar_dir.is_none(),
         summary,
         findings,
         skill_pins: clean_pins,
@@ -193,7 +193,7 @@ priv fn should_fail_exit(report: bloodtest.model.Report, cfg: bloodtest.model.Sc
     false
 }
 
-priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let home = std.sys.Env.var("HOME") ?? ""
     let pwd = std.sys.Env.var("PWD") ?? "."
     let no_color_env = std.sys.Env.var("NO_COLOR").is_some()
@@ -363,9 +363,9 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     let scan_out = run_scan_full(cfg)
     let report = scan_out.report
 
-    // Opt-in --posture: only runs subprocesses when explicitly requested
+    // --posture prints manual CIS macOS shell commands without spawning any subprocesses!
     if cfg.include_posture {
-        report.posture_checks = bloodtest.persistence.run_macos_posture_checks()
+        report.posture_checks = bloodtest.persistence.manual_macos_posture_hints()
     }
 
     // Optional --diff against a previous baseline JSON report
@@ -441,14 +441,13 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     if should_fail_exit(report, cfg) { 1u8 } else { 0u8 }
 }
 
-/// Entrypoint: wires ONLY non-network effect layers (NO std.sys.Host, NO Net, NO Dns, NO TlsRoots).
+/// Entrypoint: wires ONLY non-network, non-process effect layers (NO std.sys.Host, NO Net, NO Process).
 pub fn main() -> u8 {
     provide {
         std.sys.SystemFs,
         std.sys.Clock.Live,
         std.sys.SystemEnv,
         std.sys.SystemStdio,
-        std.sys.SystemProcess,
         std.tasks.PoolTasks
     } {
         let args = std.os.args()

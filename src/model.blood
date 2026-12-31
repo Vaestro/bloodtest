@@ -166,6 +166,14 @@ pub struct DiffEntry {
 }
 
 @derive(std.Json)
+pub struct SecretBuckets {
+    pub static_keys_and_pems: u64 = 0,
+    pub database_uris: u64 = 0,
+    pub jwts_active_or_no_exp: u64 = 0,
+    pub jwts_expired: u64 = 0,
+}
+
+@derive(std.Json)
 pub struct ScanSummary {
     pub total_findings: u64,
     pub critical: u64,
@@ -183,6 +191,7 @@ pub struct ScanSummary {
     pub bytes_scanned: u64,
     pub permission_denied_count: u64,
     pub duration_ms: u64,
+    pub transcript_secret_buckets: SecretBuckets = SecretBuckets {},
 }
 
 @derive(std.Json)
@@ -327,6 +336,24 @@ pub fn compute_summary(
         if p.signed_oms { signed += 1 }
     }
 
+    let static_keys: u64 = 0
+    let db_uris: u64 = 0
+    let jwt_active: u64 = 0
+    let jwt_exp: u64 = 0
+    for f in findings {
+        if f.pillar == "transcript_secret_egress" {
+            match f.rule_id {
+                "secret-database-uri" => { db_uris += 1 },
+                "secret-jwt-expired" => { jwt_exp += 1 },
+                "secret-jwt-signed" => { jwt_active += 1 },
+                "secret-jwt-service-role" => {
+                    if f.detail.contains("expired") { jwt_exp += 1 } else { static_keys += 1 }
+                },
+                _ => { static_keys += 1 },
+            }
+        }
+    }
+
     ScanSummary {
         total_findings: findings.len(),
         critical,
@@ -344,5 +371,11 @@ pub fn compute_summary(
         bytes_scanned,
         permission_denied_count,
         duration_ms,
+        transcript_secret_buckets: SecretBuckets {
+            static_keys_and_pems: static_keys,
+            database_uris: db_uris,
+            jwts_active_or_no_exp: jwt_active,
+            jwts_expired: jwt_exp,
+        },
     }
 }

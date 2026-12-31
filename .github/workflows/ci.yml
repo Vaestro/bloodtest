@@ -7,47 +7,77 @@ on:
 
 jobs:
   verify-and-test:
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood toolchain (v0.0.28)
+      - name: Install Blood v0.0.28 (pinned SHA-256, no pipe-to-shell)
         run: |
-          echo "Install Blood v0.0.28 from https://github.com/blood-lang/blood/releases"
-          if ! command -v blood >/dev/null 2>&1; then
-            echo "Blood toolchain runner check: verify locally with blood check && blood test && blood build --release"
-            exit 0
+          set -euo pipefail
+          VER="0.0.28"
+          ARCHIVE="blood-${VER}-macos-arm64.tar.gz"
+          EXPECTED_SHA="67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
+          curl -fsSL --retry 3 -o "/tmp/${ARCHIVE}" "https://github.com/anomalyco/blood/releases/download/v${VER}/${ARCHIVE}"
+          echo "${EXPECTED_SHA}  /tmp/${ARCHIVE}" | shasum -a 256 -c -
+          mkdir -p "$HOME/.blood/toolchains/v${VER}" "$HOME/.blood/bin"
+          tar -xzf "/tmp/${ARCHIVE}" -C "$HOME/.blood/toolchains/v${VER}" --strip-components=1 2>/dev/null || tar -xzf "/tmp/${ARCHIVE}" -C "$HOME/.blood/toolchains/v${VER}"
+          if [ ! -x "$HOME/.blood/toolchains/v${VER}/blood" ]; then
+            SUBDIR=$(find "$HOME/.blood/toolchains/v${VER}" -maxdepth 2 -name blood -type f -perm +111 | head -n1)
+            test -n "$SUBDIR"
+            mv "$(dirname "$SUBDIR")"/* "$HOME/.blood/toolchains/v${VER}/" 2>/dev/null || true
+          fi
+          ln -sfn "toolchains/v${VER}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Typecheck, run all unit/integration tests, and build release binary
+        run: |
+          set -euo pipefail
+          blood check
+          blood test
+          blood build --release -o ./bloodtest
+          ls -lh ./bloodtest
+
+      - name: Enforce zero-network and zero-process-spawn binary gate
+        run: |
+          set -euo pipefail
+          echo "=== otool -L ==="
+          otool -L ./bloodtest
+          LIBS=$(otool -L ./bloodtest | tail -n +2 | awk '{print $1}' | grep -v '^/usr/lib/libSystem.B.dylib$' || true)
+          if [ -n "$LIBS" ]; then
+            echo "FAIL: unexpected dynamic libraries linked: $LIBS"
+            exit 1
           fi
 
-      - name: Typecheck, test, and build release binary
-        run: |
-          if command -v blood >/dev/null 2>&1; then
-            blood check
-            blood test
-            blood build --release -o ./bloodtest
+          echo "=== nm -u network & process-spawn symbol check ==="
+          FORBIDDEN=$(nm -u ./bloodtest | grep -iE 'socket|connect|getaddrinfo|bind|listen|accept|sendto|recvfrom|CFNetwork|curl|posix_spawn|execve|popen|system' || true)
+          if [ -n "$FORBIDDEN" ]; then
+            echo "FAIL: forbidden network or process-spawn symbols found: $FORBIDDEN"
+            exit 1
           fi
+          echo "ZERO_NET_AND_ZERO_SPAWN_SYMBOLS"
 
-      - name: Enforce zero-network binary gate (otool -L, nm -u, sandbox-exec)
+      - name: Enforce macOS sandbox-exec (deny network*, process-fork, file-write*) gate
         run: |
-          if [ -x ./bloodtest ]; then
-            echo "=== otool -L ==="
-            otool -L ./bloodtest
-            LIBS=$(otool -L ./bloodtest | tail -n +2 | awk '{print $1}' | grep -v '^/usr/lib/libSystem.B.dylib$' || true)
-            if [ -n "$LIBS" ]; then
-              echo "FAIL: unexpected dynamic libraries linked: $LIBS"
-              exit 1
-            fi
-
-            echo "=== nm -u network symbol check ==="
-            NET_SYMS=$(nm -u ./bloodtest | grep -E 'socket|connect|getaddrinfo|bind|listen|accept|sendto|recvfrom|CFNetwork|curl' || true)
-            if [ -n "$NET_SYMS" ]; then
-              echo "FAIL: forbidden network symbols found: $NET_SYMS"
-              exit 1
-            fi
-
-            echo "=== sandbox-exec zero-network read-only check ==="
-            python3 benchmarks/gen_corpus.py --out /tmp/ci-corpus --mb 4
-            sandbox-exec -p '(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal "/dev/stdout")(literal "/dev/stderr")(literal "/dev/null"))' ./bloodtest --path /tmp/ci-corpus --json > /tmp/ci-out.json || [ $? -eq 1 ]
-            python3 -c 'import json; d=json.load(open("/tmp/ci-out.json")); assert d["zero_network_mode"] is True; assert d["summary"]["total_findings"] >= 10'
-            rm -rf /tmp/ci-corpus /tmp/ci-out.json
+          set -euo pipefail
+          python3 benchmarks/gen_corpus.py --out /tmp/ci-corpus --mb 8
+          set +e
+          sandbox-exec -p '(version 1)(allow default)(deny network*)(deny process-fork)(deny file-write*)(allow file-write* (literal "/dev/stdout")(literal "/dev/stderr")(literal "/dev/null"))' ./bloodtest --path /tmp/ci-corpus --json > /tmp/ci-out.json
+          RC=$?
+          set -e
+          if [ "$RC" -ne 1 ]; then
+            echo "FAIL: expected exit code 1 on seeded findings, got $RC"
+            exit 1
           fi
+          python3 -c '
+          import json
+          d = json.load(open("/tmp/ci-out.json"))
+          assert d["zero_network_mode"] is True
+          assert d["pure_read_only"] is True
+          assert d["summary"]["confirmed_transmitted"] == 1
+          assert d["summary"]["total_findings"] >= 20
+          assert sum(p["unique_secrets"] for p in d["provider_storage"]) == 9
+          print("CI_SANDBOX_GATE_PASS", d["summary"]["total_findings"])
+          '
+          rm -rf /tmp/ci-corpus /tmp/ci-out.json

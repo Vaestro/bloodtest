@@ -21,6 +21,7 @@ pub struct FileScanTask {
     pub rel_path: str,
     pub disp_path: str,
     pub size: u64,
+    pub now_unix: i64,
 }
 
 pub struct FileScanOut {
@@ -158,6 +159,7 @@ pub fn scan_buffer_secrets(
     emit_limit: u64,
     base_line: u64,
     disp_path: str,
+    now_unix: i64,
     mut hits: Vec<RawHit>,
 ) {
     let n = buf.len()
@@ -549,23 +551,25 @@ pub fn scan_buffer_secrets(
             }
         }
 
-        // 9. Signed JWTs (offline Base64URL decode; drops alg=none & Supabase anon)
+        // 9. Signed JWTs (offline Base64URL decode + offline exp check; drops alg=none & Supabase anon)
         if b == 'e' && starts_at(buf, i, b"eyJ") && bloodtest.util.is_token_boundary_before(buf, i) {
             let end = scan_b64url_end(buf, i, 2048)
             if end - i >= 60 {
-                let kind = bloodtest.util.classify_jwt(buf[i..end])
-                match kind {
+                let info = bloodtest.util.classify_jwt_with_time(buf[i..end], now_unix)
+                match info.kind {
                     .SupabaseServiceRole => {
                         let raw = extract_str(buf, i, end)
                         let red = bloodtest.util.redact_secret(raw)
                         let fp = bloodtest.util.sha256_short(buf[i..end])
+                        let sev = if info.expired { "HIGH" } else { "CRITICAL" }
+                        let exp_note = if info.expired { " (offline exp check: expired)" } else { "" }
                         hits.push(RawHit {
                             rule_id: "secret-jwt-service-role",
                             title: "Privileged service_role JWT found in local transcript",
-                            severity: "CRITICAL",
+                            severity: sev,
                             file: disp_path.clone(),
                             line,
-                            detail: "Offline Base64URL decode confirmed signed JWT with role=service_role.",
+                            detail: "Offline Base64URL decode confirmed signed JWT with role=service_role$exp_note.",
                             redacted: red,
                             fingerprint: fp,
                             remediation: "Rotate this service_role key immediately; it bypasses row-level security.",
@@ -574,23 +578,37 @@ pub fn scan_buffer_secrets(
                         continue
                     },
                     .SignedJwt => {
-                        // Only flag substantial non-trivial signed JWTs; skip short/anon tokens
+                        // Only flag substantial non-trivial signed JWTs; separate expired (LOW) from active/no-exp (MEDIUM)
                         if end - i >= 120 {
                             let raw = extract_str(buf, i, end)
                             if !bloodtest.util.is_placeholder_token(raw) {
                                 let red = bloodtest.util.redact_secret(raw)
                                 let fp = bloodtest.util.sha256_short(buf[i..end])
-                                hits.push(RawHit {
-                                    rule_id: "secret-jwt-signed",
-                                    title: "Signed JWT bearer token found in local transcript",
-                                    severity: "MEDIUM",
-                                    file: disp_path.clone(),
-                                    line,
-                                    detail: "Offline Base64URL decode verified JSON header with non-none signing algorithm.",
-                                    redacted: red,
-                                    fingerprint: fp,
-                                    remediation: "Check token expiration (exp) and revoke if long-lived or refreshable.",
-                                })
+                                if info.expired {
+                                    hits.push(RawHit {
+                                        rule_id: "secret-jwt-expired",
+                                        title: "Expired signed JWT found in local transcript",
+                                        severity: "LOW",
+                                        file: disp_path.clone(),
+                                        line,
+                                        detail: "Offline Base64URL decode verified signed JWT whose exp claim is in the past (exp=${info.exp_unix}).",
+                                        redacted: red,
+                                        fingerprint: fp,
+                                        remediation: "Token is expired per its exp claim; purge old local transcripts if you want a clean slate.",
+                                    })
+                                } else {
+                                    hits.push(RawHit {
+                                        rule_id: "secret-jwt-signed",
+                                        title: "Signed JWT bearer token found in local transcript",
+                                        severity: "MEDIUM",
+                                        file: disp_path.clone(),
+                                        line,
+                                        detail: "Offline Base64URL decode verified JSON header with non-none signing algorithm (unexpired or no exp claim).",
+                                        redacted: red,
+                                        fingerprint: fp,
+                                        remediation: "Check token expiration (exp) and revoke if long-lived or refreshable.",
+                                    })
+                                }
                                 i = end
                                 continue
                             }
@@ -734,7 +752,7 @@ priv fn scan_single_file(task: FileScanTask) -> FileScanOut needs { std.sys.Fs }
         let chunk_main = if rem < CHUNK_SIZE { rem } else { CHUNK_SIZE }
         let emit_lim = if chunk_main < buf.len() { chunk_main } else { buf.len() }
 
-        scan_buffer_secrets(buf.view_of(), emit_lim, cur_line, task.disp_path, mut hits)
+        scan_buffer_secrets(buf.view_of(), emit_lim, cur_line, task.disp_path, task.now_unix, mut hits)
 
         // Advance line counter across emitted portion only
         let data = buf.view_of()
@@ -759,7 +777,7 @@ priv fn scan_single_file(task: FileScanTask) -> FileScanOut needs { std.sys.Fs }
 }
 
 /// Run Pillar 4: Parallel multi-GB streaming secret-egress scan across CLI agent transcript dirs.
-pub fn run_transcript_scan(cfg: bloodtest.model.ScanConfig) -> TranscriptResult needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn run_transcript_scan(cfg: bloodtest.model.ScanConfig) -> TranscriptResult needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if !cfg.include_transcripts {
         return TranscriptResult {
             findings: [],
@@ -769,6 +787,8 @@ pub fn run_transcript_scan(cfg: bloodtest.model.ScanConfig) -> TranscriptResult 
             permission_denied: 0,
         }
     }
+
+    let now_unix = std.sys.Clock.wall().ns / 1_000_000_000i64
 
     let root_home = match cfg.custom_root {
         .Some(r) => r.clone(),
@@ -813,6 +833,7 @@ pub fn run_transcript_scan(cfg: bloodtest.model.ScanConfig) -> TranscriptResult 
                     rel_path: std.path.relative(dir, f.path),
                     disp_path: bloodtest.util.display_path(f.path, root_home),
                     size: f.size,
+                    now_unix,
                 })
             }
         }
@@ -843,6 +864,7 @@ pub fn run_transcript_scan(cfg: bloodtest.model.ScanConfig) -> TranscriptResult 
                     rel_path: std.path.relative(custom_t, f.path),
                     disp_path: bloodtest.util.display_path(f.path, root_home),
                     size: f.size,
+                    now_unix,
                 })
             }
         }

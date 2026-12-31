@@ -1,0 +1,910 @@
+namespace bloodtest.transcripts
+
+pub const CHUNK_SIZE: u64 = 2_097_152u64
+pub const TAIL_OVERLAP: u64 = 16_384u64
+
+pub struct RawHit {
+    pub rule_id: str,
+    pub title: str,
+    pub severity: str,
+    pub file: str,
+    pub line: u64,
+    pub detail: str,
+    pub redacted: str,
+    pub fingerprint: str,
+    pub remediation: str,
+}
+
+pub struct FileScanTask {
+    pub provider_idx: u64,
+    pub abs_path: str,
+    pub rel_path: str,
+    pub disp_path: str,
+    pub size: u64,
+}
+
+pub struct FileScanOut {
+    pub provider_idx: u64,
+    pub scanned_bytes: u64,
+    pub skipped_bytes: u64,
+    pub was_skipped: bool,
+    pub permission_denied: bool,
+    pub hits: Vec<RawHit>,
+}
+
+pub struct TranscriptResult {
+    pub findings: Vec<bloodtest.model.Finding>,
+    pub provider_storage: Vec<bloodtest.model.ProviderStorage>,
+    pub files_scanned: u64,
+    pub bytes_scanned: u64,
+    pub permission_denied: u64,
+}
+
+priv fn starts_at(buf: [u8], pos: u64, needle: [u8]) -> bool {
+    let n = needle.len()
+    if pos + n > buf.len() { return false }
+    let i: u64 = 0
+    while i < n {
+        if buf[pos + i] != needle[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn scan_token_end(buf: [u8], start: u64, max_len: u64) -> u64 {
+    let lim = if start + max_len < buf.len() { start + max_len } else { buf.len() }
+    let i = start
+    while i < lim && bloodtest.util.is_token_char(buf[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn scan_b64url_end(buf: [u8], start: u64, max_len: u64) -> u64 {
+    let lim = if start + max_len < buf.len() { start + max_len } else { buf.len() }
+    let i = start
+    while i < lim && bloodtest.util.is_b64url_char(buf[i]) {
+        i += 1
+    }
+    // Strip trailing sentence punctuation '.' so a JWT followed by a period is not rejected
+    while i > start && buf[i - 1] == '.' {
+        i -= 1
+    }
+    i
+}
+
+priv fn has_secret_diversity(s: str) -> bool {
+    let has_digit = false
+    let has_upper = false
+    let has_lower = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { has_digit = true }
+        else if b >= 'A' && b <= 'Z' { has_upper = true }
+        else if b >= 'a' && b <= 'z' { has_lower = true }
+        i += 1
+    }
+    // Reject all-lowercase hyphenated CSS classes like sk-proj-card-header-wrapper-container
+    has_digit && (has_upper || has_lower)
+}
+
+priv fn scan_uri_end(buf: [u8], start: u64, max_len: u64) -> u64 {
+    let lim = if start + max_len < buf.len() { start + max_len } else { buf.len() }
+    let i = start
+    while i < lim && bloodtest.util.is_uri_char(buf[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn extract_str(buf: [u8], start: u64, end: u64) -> str {
+    std.text.from_utf8_slice(buf[start..end]) catch { _ => "" }
+}
+
+priv fn inspect_db_uri(uri: str) -> Option<(str, str)> {
+    // Expect scheme://[user]:pass@host (split on LAST '@' across entire rest so passwords with '@', '/', '?' never leak!)
+    let scheme_end = uri.find("://") catch { _ => return .None }
+    let scheme = uri[0..scheme_end].clone()
+    let rest = uri[scheme_end + 3..uri.len()].clone()
+    let last_at = bloodtest.util.find_last_byte(rest, '@')
+    if last_at >= rest.len() { return .None }
+    let auth = rest[0..last_at].clone()
+    let after_at = rest[last_at + 1..rest.len()].clone()
+    let colon = auth.find(":") catch { _ => return .None }
+    let user = auth[0..colon].clone()
+    let pass = auth[colon + 1..auth.len()].clone()
+    if pass.len() < 4 { return .None }
+    if pass.starts_with("$$") || pass.starts_with("{") || bloodtest.util.is_placeholder_token(pass) {
+        return .None
+    }
+    // Extract hostname up to / ? : , )
+    let slash_pos = after_at.find("/") catch { _ => after_at.len() }
+    let q_pos = after_at.find("?") catch { _ => after_at.len() }
+    let host_port_end = if slash_pos < q_pos { slash_pos } else { q_pos }
+    let host_port = after_at[0..host_port_end].clone()
+    let h_end = if host_port.starts_with("[") {
+        let rb = host_port.find("]") catch { _ => host_port.len() }
+        if rb < host_port.len() { rb + 1 } else { host_port.len() }
+    } else {
+        host_port.find(":") catch { _ => host_port.len() }
+    }
+    let host_raw = host_port[0..h_end].clone()
+    let host = std.text.ascii_lower_str(host_raw)
+    if host.is_empty()
+        || host == "localhost"
+        || host == "127.0.0.1"
+        || host == "0.0.0.0"
+        || host == "::1"
+        || host == "[::1]"
+        || host == "postgres"
+        || host == "db"
+        || host == "redis"
+        || host == "mongo"
+        || host.ends_with(".local")
+        || host.contains("example")
+    {
+        return .None
+    }
+    let redacted = "$scheme://$user:****@$host"
+    let fp_key = "$scheme|$user|$host"
+    .Some((redacted, fp_key))
+}
+
+/// Fast single-pass secret scanner over a chunk `[0..buf.len()]` that only emits matches
+/// whose start index is `< emit_limit` (eliminating chunk-boundary duplicates cleanly).
+pub fn scan_buffer_secrets(
+    buf: [u8],
+    emit_limit: u64,
+    base_line: u64,
+    disp_path: str,
+    mut hits: Vec<RawHit>,
+) {
+    let n = buf.len()
+    let lim = if emit_limit < n { emit_limit } else { n }
+    let line = base_line
+    let i: u64 = 0
+
+    while i < lim {
+        let b = buf[i]
+        if b == '\n' {
+            line += 1
+            i += 1
+            continue
+        }
+
+        // Fast first-byte dispatch (skip >95% of bytes in 1 compare)
+        if b != 'g' && b != 'A' && b != 's' && b != 'r' && b != 'x' && b != 'e' && b != '-' && b != 'h' && b != 'p' && b != 'm' {
+            i += 1
+            continue
+        }
+
+        // 1. GitHub classic (ghp_/gho_/ghu_/ghs_/ghr_) & fine-grained (github_pat_)
+        if b == 'g' && bloodtest.util.is_token_boundary_before(buf, i) {
+            if starts_at(buf, i, b"ghp_") || starts_at(buf, i, b"gho_") || starts_at(buf, i, b"ghu_") || starts_at(buf, i, b"ghs_") || starts_at(buf, i, b"ghr_") {
+                let end = scan_token_end(buf, i, 44)
+                if end - i == 40 && bloodtest.util.validate_github_classic_token(buf[i..end]) {
+                    let raw = extract_str(buf, i, end)
+                    if !raw.is_empty() && !bloodtest.util.is_placeholder_token(raw) {
+                        let red = bloodtest.util.redact_secret(raw)
+                        let fp = bloodtest.util.sha256_short(buf[i..end])
+                        hits.push(RawHit {
+                            rule_id: "secret-github-classic",
+                            title: "Validated GitHub classic token found in local transcript",
+                            severity: "CRITICAL",
+                            file: disp_path.clone(),
+                            line,
+                            detail: "IEEE CRC32 + Base62 checksum verified for GitHub token prefix ${raw[0..4]}.",
+                            redacted: red,
+                            fingerprint: fp,
+                            remediation: "Revoke this GitHub token in Developer Settings and purge affected local transcripts.",
+                        })
+                        i = end
+                        continue
+                    }
+                }
+            } else if starts_at(buf, i, b"github_pat_") {
+                let end = scan_token_end(buf, i, 120)
+                if end - i >= 80 && end - i <= 110 {
+                    let raw = extract_str(buf, i, end)
+                    if !raw.is_empty() && !bloodtest.util.is_placeholder_token(raw) {
+                        let red = bloodtest.util.redact_secret(raw)
+                        let fp = bloodtest.util.sha256_short(buf[i..end])
+                        hits.push(RawHit {
+                            rule_id: "secret-github-fine-grained",
+                            title: "GitHub fine-grained personal access token found in local transcript",
+                            severity: "CRITICAL",
+                            file: disp_path.clone(),
+                            line,
+                            detail: "Matched github_pat_ fine-grained token format (${end - i} chars).",
+                            redacted: red,
+                            fingerprint: fp,
+                            remediation: "Revoke this fine-grained PAT in GitHub settings and rotate impacted secrets.",
+                        })
+                        i = end
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 2. AWS Access Key ID (AKIA/ASIA) & Google API Key (AIza)
+        if b == 'A' && bloodtest.util.is_token_boundary_before(buf, i) {
+            if starts_at(buf, i, b"AKIA") || starts_at(buf, i, b"ASIA") {
+                let end = scan_token_end(buf, i, 24)
+                if end - i == 20 {
+                    if bloodtest.util.decode_aws_account_id(buf[i..end]) is .Some(acct) {
+                        let raw = extract_str(buf, i, end)
+                        let red = bloodtest.util.redact_secret(raw)
+                        let fp = bloodtest.util.sha256_short(buf[i..end])
+                        let last4 = acct % 10000u64
+                        let d0 = (last4 / 1000u64) % 10u64
+                        let d1 = (last4 / 100u64) % 10u64
+                        let d2 = (last4 / 10u64) % 10u64
+                        let d3 = last4 % 10u64
+                        hits.push(RawHit {
+                            rule_id: "secret-aws-access-key",
+                            title: "AWS Access Key ID found in local transcript",
+                            severity: "HIGH",
+                            file: disp_path.clone(),
+                            line,
+                            detail: "RFC 4648 Base32 decode validated AWS key structure (derived account ID suffix: ****$d0$d1$d2$d3).",
+                            redacted: red,
+                            fingerprint: fp,
+                            remediation: "Deactivate and rotate this AWS IAM access key if still active.",
+                        })
+                        i = end
+                        continue
+                    }
+                }
+            } else if starts_at(buf, i, b"AIza") {
+                let end = scan_token_end(buf, i, 44)
+                if end - i == 39 {
+                    let raw = extract_str(buf, i, end)
+                    if !raw.is_empty() && !bloodtest.util.is_placeholder_token(raw) {
+                        let red = bloodtest.util.redact_secret(raw)
+                        let fp = bloodtest.util.sha256_short(buf[i..end])
+                        hits.push(RawHit {
+                            rule_id: "secret-google-api-key",
+                            title: "Google API key found in local transcript",
+                            severity: "MEDIUM",
+                            file: disp_path.clone(),
+                            line,
+                            detail: "Matched 39-character AIza API key format (may be client-restricted; verify API restrictions).",
+                            redacted: red,
+                            fingerprint: fp,
+                            remediation: "Verify HTTP referrer/API restrictions or rotate this key in Google Cloud Console.",
+                        })
+                        i = end
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 3. AI Provider API keys (sk-ant-, sk-proj-, sk-svcacct-, sk-admin-, legacy T3BlbkFJ), Stripe live (sk_live_), Sentry (sntrys_)
+        if b == 's' && bloodtest.util.is_token_boundary_before(buf, i) {
+            if starts_at(buf, i, b"sk-ant-") || starts_at(buf, i, b"sk-proj-") || starts_at(buf, i, b"sk-svcacct-") || starts_at(buf, i, b"sk-admin-") {
+                let end = scan_token_end(buf, i, 220)
+                if end - i >= 36 {
+                    let raw = extract_str(buf, i, end)
+                    if !raw.is_empty() && has_secret_diversity(raw) && !bloodtest.util.is_placeholder_token(raw) {
+                        let red = bloodtest.util.redact_secret(raw)
+                        let fp = bloodtest.util.sha256_short(buf[i..end])
+                        hits.push(RawHit {
+                            rule_id: "secret-ai-api-key",
+                            title: "LLM provider API key found in local transcript",
+                            severity: "CRITICAL",
+                            file: disp_path.clone(),
+                            line,
+                            detail: "Matched high-confidence provider API key prefix (${end - i} chars).",
+                            redacted: red,
+                            fingerprint: fp,
+                            remediation: "Rotate this API key in the provider dashboard and remove it from local transcripts.",
+                        })
+                        i = end
+                        continue
+                    }
+                }
+            } else if starts_at(buf, i, b"sk-") {
+                let end = scan_token_end(buf, i, 80)
+                if end - i >= 48 {
+                    let raw = extract_str(buf, i, end)
+                    if raw.contains("T3BlbkFJ") && !bloodtest.util.is_placeholder_token(raw) {
+                        let red = bloodtest.util.redact_secret(raw)
+                        let fp = bloodtest.util.sha256_short(buf[i..end])
+                        hits.push(RawHit {
+                            rule_id: "secret-ai-api-key",
+                            title: "Legacy LLM provider API key found in local transcript",
+                            severity: "CRITICAL",
+                            file: disp_path.clone(),
+                            line,
+                            detail: "Matched legacy API key signature containing T3BlbkFJ marker.",
+                            redacted: red,
+                            fingerprint: fp,
+                            remediation: "Rotate this legacy API key immediately.",
+                        })
+                        i = end
+                        continue
+                    }
+                }
+            } else if starts_at(buf, i, b"sk_live_") {
+                let end = scan_token_end(buf, i, 128)
+                if end - i >= 32 {
+                    let raw = extract_str(buf, i, end)
+                    if !raw.is_empty() && !bloodtest.util.is_placeholder_token(raw) {
+                        let red = bloodtest.util.redact_secret(raw)
+                        let fp = bloodtest.util.sha256_short(buf[i..end])
+                        hits.push(RawHit {
+                            rule_id: "secret-stripe-live-key",
+                            title: "Stripe live secret key found in local transcript",
+                            severity: "CRITICAL",
+                            file: disp_path.clone(),
+                            line,
+                            detail: "Matched sk_live_ payment API secret key (${end - i} chars).",
+                            redacted: red,
+                            fingerprint: fp,
+                            remediation: "Roll this live Stripe key immediately in the Stripe dashboard.",
+                        })
+                        i = end
+                        continue
+                    }
+                }
+            } else if starts_at(buf, i, b"sntrys_") {
+                let end = scan_token_end(buf, i, 128)
+                if end - i >= 40 {
+                    let raw = extract_str(buf, i, end)
+                    if !raw.is_empty() && !bloodtest.util.is_placeholder_token(raw) {
+                        let red = bloodtest.util.redact_secret(raw)
+                        let fp = bloodtest.util.sha256_short(buf[i..end])
+                        hits.push(RawHit {
+                            rule_id: "secret-observability-token",
+                            title: "Observability auth token (sntrys_) found in local transcript",
+                            severity: "HIGH",
+                            file: disp_path.clone(),
+                            line,
+                            detail: "Matched sntrys_ auth token (${end - i} chars).",
+                            redacted: red,
+                            fingerprint: fp,
+                            remediation: "Revoke and regenerate this auth token in your observability settings.",
+                        })
+                        i = end
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 4. Stripe restricted live key (rk_live_) & Redis URI
+        if b == 'r' && bloodtest.util.is_token_boundary_before(buf, i) {
+            if starts_at(buf, i, b"rk_live_") {
+                let end = scan_token_end(buf, i, 128)
+                if end - i >= 32 {
+                    let raw = extract_str(buf, i, end)
+                    if !raw.is_empty() && !bloodtest.util.is_placeholder_token(raw) {
+                        let red = bloodtest.util.redact_secret(raw)
+                        let fp = bloodtest.util.sha256_short(buf[i..end])
+                        hits.push(RawHit {
+                            rule_id: "secret-stripe-live-key",
+                            title: "Stripe restricted live key found in local transcript",
+                            severity: "CRITICAL",
+                            file: disp_path.clone(),
+                            line,
+                            detail: "Matched rk_live_ payment API key (${end - i} chars).",
+                            redacted: red,
+                            fingerprint: fp,
+                            remediation: "Roll this restricted live Stripe key immediately.",
+                        })
+                        i = end
+                        continue
+                    }
+                }
+            } else if starts_at(buf, i, b"redis://") || starts_at(buf, i, b"rediss://") {
+                let end = scan_uri_end(buf, i, 256)
+                let raw = extract_str(buf, i, end)
+                if inspect_db_uri(raw) is .Some(pair) {
+                    let fp = bloodtest.util.sha256_short(pair.1)
+                    hits.push(RawHit {
+                        rule_id: "secret-database-uri",
+                        title: "Database URI with embedded credentials found in local transcript",
+                        severity: "HIGH",
+                        file: disp_path.clone(),
+                        line,
+                        detail: "Non-localhost Redis connection URI includes an inline password.",
+                        redacted: pair.0,
+                        fingerprint: fp,
+                        remediation: "Rotate database credentials and avoid pasting connection URIs into agent prompts.",
+                    })
+                    i = end
+                    continue
+                }
+            }
+        }
+
+        // 5. Slack tokens (xoxb-/xoxp-/xapp-)
+        if b == 'x' && bloodtest.util.is_token_boundary_before(buf, i) {
+            if starts_at(buf, i, b"xoxb-") || starts_at(buf, i, b"xoxp-") || starts_at(buf, i, b"xapp-") {
+                let end = scan_token_end(buf, i, 128)
+                if end - i >= 28 {
+                    let raw = extract_str(buf, i, end)
+                    if !raw.is_empty() && !bloodtest.util.is_placeholder_token(raw) {
+                        let red = bloodtest.util.redact_secret(raw)
+                        let fp = bloodtest.util.sha256_short(buf[i..end])
+                        hits.push(RawHit {
+                            rule_id: "secret-slack-token",
+                            title: "Slack OAuth/App token found in local transcript",
+                            severity: "HIGH",
+                            file: disp_path.clone(),
+                            line,
+                            detail: "Matched Slack token prefix ${raw[0..5]} (${end - i} chars).",
+                            redacted: red,
+                            fingerprint: fp,
+                            remediation: "Revoke this Slack token in your Slack app dashboard.",
+                        })
+                        i = end
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 6. Slack webhook URLs
+        if b == 'h' && starts_at(buf, i, b"hooks.slack.com/services/") {
+            let end = scan_uri_end(buf, i, 128)
+            if end - i >= 45 {
+                let raw = extract_str(buf, i, end)
+                if !bloodtest.util.is_placeholder_token(raw) {
+                    let red = "hooks.slack.com/services/****...****"
+                    let fp = bloodtest.util.sha256_short(buf[i..end])
+                    hits.push(RawHit {
+                        rule_id: "secret-slack-webhook",
+                        title: "Slack incoming webhook URL found in local transcript",
+                        severity: "MEDIUM",
+                        file: disp_path.clone(),
+                        line,
+                        detail: "Matched Slack webhook endpoint URL.",
+                        redacted: red,
+                        fingerprint: fp,
+                        remediation: "Regenerate this Slack webhook URL if exposed outside private sessions.",
+                    })
+                    i = end
+                    continue
+                }
+            }
+        }
+
+        // 7. Database URIs (postgres://, postgresql://, postgresql+asyncpg://, mongodb://, mongodb+srv://, mysql://)
+        if (b == 'p' && (starts_at(buf, i, b"postgres://") || starts_at(buf, i, b"postgresql://") || starts_at(buf, i, b"postgresql+")))
+            || (b == 'm' && (starts_at(buf, i, b"mongodb://") || starts_at(buf, i, b"mongodb+srv://") || starts_at(buf, i, b"mysql://") || starts_at(buf, i, b"mysql+")))
+        {
+            if bloodtest.util.is_token_boundary_before(buf, i) {
+                let end = scan_uri_end(buf, i, 320)
+                let raw = extract_str(buf, i, end)
+                if inspect_db_uri(raw) is .Some(pair) {
+                    let fp = bloodtest.util.sha256_short(pair.1)
+                    hits.push(RawHit {
+                        rule_id: "secret-database-uri",
+                        title: "Database URI with embedded credentials found in local transcript",
+                        severity: "HIGH",
+                        file: disp_path.clone(),
+                        line,
+                        detail: "Non-localhost database connection string contains an inline password.",
+                        redacted: pair.0,
+                        fingerprint: fp,
+                        remediation: "Rotate this database password and remove connection strings from local transcripts.",
+                    })
+                    i = end
+                    continue
+                }
+            }
+        }
+
+        // 8. PEM Private Keys (handles both real newlines and JSONL-escaped \\n; requires real key body!)
+        if b == '-' && starts_at(buf, i, b"-----BEGIN ") {
+            let hdr_lim = if i + 80 < n { i + 80 } else { n }
+            let hdr_end = std.bytes.find(buf, i + 11, hdr_lim, b"PRIVATE KEY-----")
+            if hdr_end < hdr_lim {
+                let after_hdr = hdr_end + 16
+                let scan_end = if after_hdr + 2048 < n { after_hdr + 2048 } else { n }
+                // Count base64 body characters following header newline/escape
+                let p = after_hdr
+                if p + 1 < n && buf[p] == '\\' && buf[p + 1] == 'n' { p += 2 }
+                else if p < n && (buf[p] == '\n' || buf[p] == '\r') { p += 1 }
+                if p < n && buf[p] == '\n' { p += 1 }
+                let b64_chars: u64 = 0
+                let k = p
+                while k < scan_end && b64_chars < 40 {
+                    let c = buf[k]
+                    if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=' {
+                        b64_chars += 1
+                        k += 1
+                    } else if c == '\n' || c == '\r' {
+                        k += 1
+                    } else if c == '\\' && k + 1 < scan_end && buf[k + 1] == 'n' {
+                        k += 2
+                    } else {
+                        break
+                    }
+                }
+                if b64_chars >= 32 {
+                    let sample_end = if after_hdr + 96 < n { after_hdr + 96 } else { n }
+                    let sample = extract_str(buf, i, sample_end)
+                    if !bloodtest.util.is_placeholder_token(sample) {
+                        let fp = bloodtest.util.sha256_short(buf[i..sample_end])
+                        hits.push(RawHit {
+                            rule_id: "secret-private-key-pem",
+                            title: "PEM private key block found in local transcript",
+                            severity: "CRITICAL",
+                            file: disp_path.clone(),
+                            line,
+                            detail: "Detected PEM PRIVATE KEY material (raw or JSONL-escaped) inside local transcript.",
+                            redacted: "-----BEGIN [REDACTED PRIVATE KEY]-----",
+                            fingerprint: fp,
+                            remediation: "Revoke and replace this private key immediately; never paste private keys into agent chats.",
+                        })
+                        i = after_hdr
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 9. Signed JWTs (offline Base64URL decode; drops alg=none & Supabase anon)
+        if b == 'e' && starts_at(buf, i, b"eyJ") && bloodtest.util.is_token_boundary_before(buf, i) {
+            let end = scan_b64url_end(buf, i, 2048)
+            if end - i >= 60 {
+                let kind = bloodtest.util.classify_jwt(buf[i..end])
+                match kind {
+                    .SupabaseServiceRole => {
+                        let raw = extract_str(buf, i, end)
+                        let red = bloodtest.util.redact_secret(raw)
+                        let fp = bloodtest.util.sha256_short(buf[i..end])
+                        hits.push(RawHit {
+                            rule_id: "secret-jwt-service-role",
+                            title: "Privileged service_role JWT found in local transcript",
+                            severity: "CRITICAL",
+                            file: disp_path.clone(),
+                            line,
+                            detail: "Offline Base64URL decode confirmed signed JWT with role=service_role.",
+                            redacted: red,
+                            fingerprint: fp,
+                            remediation: "Rotate this service_role key immediately; it bypasses row-level security.",
+                        })
+                        i = end
+                        continue
+                    },
+                    .SignedJwt => {
+                        // Only flag substantial non-trivial signed JWTs; skip short/anon tokens
+                        if end - i >= 120 {
+                            let raw = extract_str(buf, i, end)
+                            if !bloodtest.util.is_placeholder_token(raw) {
+                                let red = bloodtest.util.redact_secret(raw)
+                                let fp = bloodtest.util.sha256_short(buf[i..end])
+                                hits.push(RawHit {
+                                    rule_id: "secret-jwt-signed",
+                                    title: "Signed JWT bearer token found in local transcript",
+                                    severity: "MEDIUM",
+                                    file: disp_path.clone(),
+                                    line,
+                                    detail: "Offline Base64URL decode verified JSON header with non-none signing algorithm.",
+                                    redacted: red,
+                                    fingerprint: fp,
+                                    remediation: "Check token expiration (exp) and revoke if long-lived or refreshable.",
+                                })
+                                i = end
+                                continue
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        i += 1
+    }
+}
+
+priv fn should_skip_transcript_path(rel_path: str) -> bool {
+    let lo = std.text.ascii_lower_str(rel_path)
+    // Skip known binary/media/database/cache extensions quickly before open (checked on RELATIVE path inside provider!)
+    lo.ends_with(".sqlite")
+        || lo.ends_with(".sqlite3")
+        || lo.ends_with(".db")
+        || lo.ends_with(".vscdb")
+        || lo.ends_with(".vscdb-wal")
+        || lo.ends_with(".vscdb-shm")
+        || lo.ends_with(".ldb")
+        || lo.ends_with(".png")
+        || lo.ends_with(".jpg")
+        || lo.ends_with(".jpeg")
+        || lo.ends_with(".webp")
+        || lo.ends_with(".gif")
+        || lo.ends_with(".pdf")
+        || lo.ends_with(".zip")
+        || lo.ends_with(".gz")
+        || lo.ends_with(".tar")
+        || lo.ends_with(".wasm")
+        || lo.ends_with(".dylib")
+        || lo.ends_with(".so")
+        || lo.ends_with(".mp4")
+        || lo.ends_with(".mp3")
+        || lo.ends_with(".wav")
+        || lo.ends_with(".bin")
+        || lo.ends_with(".k2")
+        || lo.contains("/node_modules/")
+        || lo.contains("/.git/")
+        || lo.starts_with("cache/")
+        || lo.contains("/cache/")
+        || lo.starts_with("cacheddata/")
+        || lo.contains("/cacheddata/")
+}
+
+priv fn scan_single_file(task: FileScanTask) -> FileScanOut needs { std.sys.Fs } {
+    if task.size == 0 {
+        return FileScanOut {
+            provider_idx: task.provider_idx,
+            scanned_bytes: 0,
+            skipped_bytes: 0,
+            was_skipped: false,
+            permission_denied: false,
+            hits: [],
+        }
+    }
+
+    if should_skip_transcript_path(task.rel_path) {
+        return FileScanOut {
+            provider_idx: task.provider_idx,
+            scanned_bytes: 0,
+            skipped_bytes: task.size,
+            was_skipped: true,
+            permission_denied: false,
+            hits: [],
+        }
+    }
+
+    let fd_res = try std.sys.Fs.open(task.abs_path, std.sys.OpenHow.Read)
+    let fd = match fd_res {
+        .Ok(f) => f,
+        .Err(e) => {
+            return FileScanOut {
+                provider_idx: task.provider_idx,
+                scanned_bytes: 0,
+                skipped_bytes: task.size,
+                was_skipped: true,
+                permission_denied: e.kind == .Denied,
+                hits: [],
+            }
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    // Snapshot file size at open so actively appending transcripts terminate cleanly
+    let snap_size = std.sys.Fs.size(fd) catch { _ => task.size }
+    if snap_size == 0 {
+        return FileScanOut {
+            provider_idx: task.provider_idx,
+            scanned_bytes: 0,
+            skipped_bytes: 0,
+            was_skipped: false,
+            permission_denied: false,
+            hits: [],
+        }
+    }
+
+    // Sniff first 4 KiB to skip binary files accurately
+    let head = std.bytes.Bytes.with_capacity(4096)
+    let sniff_len = if snap_size < 4096 { snap_size } else { 4096 }
+    let _ = std.sys.Fs.read_at(fd, 0, sniff_len, mut head) catch {
+        _ => {
+            return FileScanOut {
+                provider_idx: task.provider_idx,
+                scanned_bytes: 0,
+                skipped_bytes: snap_size,
+                was_skipped: true,
+                permission_denied: false,
+                hits: [],
+            }
+        },
+    }
+    if bloodtest.util.is_binary_sniff(head.view_of()) {
+        return FileScanOut {
+            provider_idx: task.provider_idx,
+            scanned_bytes: 0,
+            skipped_bytes: snap_size,
+            was_skipped: true,
+            permission_denied: false,
+            hits: [],
+        }
+    }
+
+    // Stream file in reusable 2 MiB + 16 KiB tail chunks (strictly O(1) RSS per worker)
+    let hits: Vec<RawHit> = []
+    let buf = std.bytes.Bytes.with_capacity(CHUNK_SIZE + TAIL_OVERLAP)
+    let offset: u64 = 0
+    let cur_line: u64 = 1
+
+    while offset < snap_size {
+        buf.clear()
+        let rem = snap_size - offset
+        let want = if rem < CHUNK_SIZE + TAIL_OVERLAP { rem } else { CHUNK_SIZE + TAIL_OVERLAP }
+        let got = std.sys.Fs.read_at(fd, offset, want, mut buf) catch { _ => break }
+        if got == 0 { break }
+
+        let chunk_main = if rem < CHUNK_SIZE { rem } else { CHUNK_SIZE }
+        let emit_lim = if chunk_main < buf.len() { chunk_main } else { buf.len() }
+
+        scan_buffer_secrets(buf.view_of(), emit_lim, cur_line, task.disp_path, mut hits)
+
+        // Advance line counter across emitted portion only
+        let data = buf.view_of()
+        let k: u64 = 0
+        while k < emit_lim {
+            if data[k] == '\n' { cur_line += 1 }
+            k += 1
+        }
+
+        if rem <= CHUNK_SIZE { break }
+        offset += CHUNK_SIZE
+    }
+
+    FileScanOut {
+        provider_idx: task.provider_idx,
+        scanned_bytes: snap_size,
+        skipped_bytes: 0,
+        was_skipped: false,
+        permission_denied: false,
+        hits,
+    }
+}
+
+/// Run Pillar 4: Parallel multi-GB streaming secret-egress scan across CLI agent transcript dirs.
+pub fn run_transcript_scan(cfg: bloodtest.model.ScanConfig) -> TranscriptResult needs { std.sys.Fs, std.tasks.Tasks } {
+    if !cfg.include_transcripts {
+        return TranscriptResult {
+            findings: [],
+            provider_storage: [],
+            files_scanned: 0,
+            bytes_scanned: 0,
+            permission_denied: 0,
+        }
+    }
+
+    let root_home = match cfg.custom_root {
+        .Some(r) => r.clone(),
+        .None => cfg.home_dir.clone(),
+    }
+
+    let provider_names = ["Claude Code", "Codex CLI", "Cursor", "Gemini / Antigravity"]
+    let provider_rels = [".claude", ".codex", ".cursor", ".gemini"]
+
+    let storage: Vec<bloodtest.model.ProviderStorage> = []
+    let tasks: Vec<FileScanTask> = []
+    let denied: u64 = 0
+
+    let p_idx: u64 = 0
+    while p_idx < provider_rels.len() {
+        let dir = std.path.join(root_home, provider_rels[p_idx])
+        let disp_root = bloodtest.util.display_path(dir, root_home)
+        storage.push(bloodtest.model.ProviderStorage {
+            provider: provider_names[p_idx].clone(),
+            root: disp_root,
+            files_scanned: 0,
+            bytes_scanned: 0,
+            files_skipped: 0,
+            bytes_skipped: 0,
+            unique_secrets: 0,
+            total_occurrences: 0,
+        })
+
+        let exists = std.sys.Fs.exists(dir) catch { _ => false }
+        if exists {
+            let w = bloodtest.util.walk_dir(dir, 8, false)
+            denied += w.permission_denied
+            for f in w.files {
+                // Skip own credential files (audited by Pillar 2 permissions check, not transcript egress)
+                let base = bloodtest.util.basename(f.path)
+                if base == ".credentials.json" || base == "auth.json" || base == "oauth_creds.json" {
+                    continue
+                }
+                tasks.push(FileScanTask {
+                    provider_idx: p_idx,
+                    abs_path: f.path.clone(),
+                    rel_path: std.path.relative(dir, f.path),
+                    disp_path: bloodtest.util.display_path(f.path, root_home),
+                    size: f.size,
+                })
+            }
+        }
+        p_idx += 1
+    }
+
+    // Also scan custom transcripts directory if provided under custom_root/transcripts
+    if cfg.custom_root.is_some() {
+        let custom_t = std.path.join(root_home, "transcripts")
+        if (std.sys.Fs.exists(custom_t) catch { _ => false }) {
+            let idx = storage.len()
+            storage.push(bloodtest.model.ProviderStorage {
+                provider: "Custom Transcripts",
+                root: bloodtest.util.display_path(custom_t, root_home),
+                files_scanned: 0,
+                bytes_scanned: 0,
+                files_skipped: 0,
+                bytes_skipped: 0,
+                unique_secrets: 0,
+                total_occurrences: 0,
+            })
+            let w = bloodtest.util.walk_dir(custom_t, 6, false)
+            denied += w.permission_denied
+            for f in w.files {
+                tasks.push(FileScanTask {
+                    provider_idx: idx,
+                    abs_path: f.path.clone(),
+                    rel_path: std.path.relative(custom_t, f.path),
+                    disp_path: bloodtest.util.display_path(f.path, root_home),
+                    size: f.size,
+                })
+            }
+        }
+    }
+
+    // Parallel work-stealing execution across all CPU cores via PoolTasks (1 file per work unit)
+    let results = std.tasks.par_map_dynamic(tasks.view_of(), 1, scan_single_file)
+
+    let total_files: u64 = 0
+    let total_bytes: u64 = 0
+    let findings: Vec<bloodtest.model.Finding> = []
+    let dedup_idx: Map<str, u64> = Map.new()
+
+    for r in move results {
+        let pidx = r.provider_idx
+        if r.permission_denied { denied += 1 }
+        if r.was_skipped {
+            storage[pidx].files_skipped += 1
+            storage[pidx].bytes_skipped += r.skipped_bytes
+        } else {
+            storage[pidx].files_scanned += 1
+            storage[pidx].bytes_scanned += r.scanned_bytes
+            total_files += 1
+            total_bytes += r.scanned_bytes
+        }
+
+        for h in move r.hits {
+            storage[pidx].total_occurrences += 1
+            let key = "${h.rule_id}|${h.fingerprint}"
+            match dedup_idx.lookup(key) {
+                .Some(existing_i) => {
+                    findings[existing_i].occurrences += 1
+                },
+                .None => {
+                    let new_i = findings.len()
+                    dedup_idx.insert(move key, new_i)
+                    storage[pidx].unique_secrets += 1
+                    findings.push(bloodtest.model.Finding {
+                        rule_id: h.rule_id,
+                        pillar: "transcript_secret_egress",
+                        title: h.title,
+                        severity: h.severity,
+                        evidence_tier: "PRESENT_OR_DORMANT",
+                        standards: ["OWASP:ASI03", "OWASP:MCP10", "NIST:AI-IDENTITY"],
+                        file: h.file,
+                        line: h.line,
+                        detail: h.detail,
+                        redacted_match: h.redacted,
+                        fingerprint: h.fingerprint,
+                        occurrences: 1,
+                        remediation: h.remediation,
+                    })
+                },
+            }
+        }
+    }
+
+    TranscriptResult {
+        findings,
+        provider_storage: storage,
+        files_scanned: total_files,
+        bytes_scanned: total_bytes,
+        permission_denied: denied,
+    }
+}

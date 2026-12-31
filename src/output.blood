@@ -1,0 +1,439 @@
+namespace bloodtest.output
+
+priv fn hash_prefix(h: str) -> str {
+    let n = if h.len() < 12 { h.len() } else { 12 }
+    let end = h.floor_char_boundary(n)
+    h[0..end].clone()
+}
+
+/// Compute drift between a previous JSON baseline report and the current report.
+pub fn compute_diff(prev: bloodtest.model.Report, cur: bloodtest.model.Report, include_transcripts: bool) -> Vec<bloodtest.model.DiffEntry> {
+    let entries: Vec<bloodtest.model.DiffEntry> = []
+
+    // 1. Skill & MCP config SHA-256 pin drift
+    let prev_pins: Map<str, str> = Map.new()
+    for p in prev.skill_pins {
+        prev_pins.insert(p.path.clone(), p.sha256.clone())
+    }
+    let cur_pins: Map<str, str> = Map.new()
+    for p in cur.skill_pins {
+        cur_pins.insert(p.path.clone(), p.sha256.clone())
+        match prev_pins.lookup(p.path) {
+            .None => {
+                entries.push(bloodtest.model.DiffEntry {
+                    kind: "pin_added",
+                    key: p.path.clone(),
+                    detail: "New ${p.kind} file detected (sha256: ${hash_prefix(p.sha256)}...)",
+                })
+            },
+            .Some(old_hash) => {
+                if old_hash != p.sha256 {
+                    entries.push(bloodtest.model.DiffEntry {
+                        kind: "pin_modified",
+                        key: p.path.clone(),
+                        detail: "SHA-256 changed (${hash_prefix(old_hash)} -> ${hash_prefix(p.sha256)})",
+                    })
+                }
+            },
+        }
+    }
+    for p in prev.skill_pins {
+        if !cur_pins.contains(p.path) {
+            entries.push(bloodtest.model.DiffEntry {
+                kind: "pin_removed",
+                key: p.path.clone(),
+                detail: "Previously pinned ${p.kind} file removed",
+            })
+        }
+    }
+
+    // 2. MCP server additions / removals
+    let prev_mcps: Set<str> = Set.new()
+    for m in prev.mcp_servers {
+        prev_mcps.insert("${m.source_file}|${m.name}")
+    }
+    let cur_mcps: Set<str> = Set.new()
+    for m in cur.mcp_servers {
+        let k = "${m.source_file}|${m.name}"
+        cur_mcps.insert(k.clone())
+        if !prev_mcps.contains(k) {
+            entries.push(bloodtest.model.DiffEntry {
+                kind: "mcp_added",
+                key: m.name.clone(),
+                detail: "New MCP server '${m.name}' (${m.transport}) in ${m.source_file}",
+            })
+        }
+    }
+    for m in prev.mcp_servers {
+        let k = "${m.source_file}|${m.name}"
+        if !cur_mcps.contains(k) {
+            entries.push(bloodtest.model.DiffEntry {
+                kind: "mcp_removed",
+                key: m.name.clone(),
+                detail: "MCP server '${m.name}' removed from ${m.source_file}",
+            })
+        }
+    }
+
+    // 3. New / resolved findings
+    let prev_fps: Set<str> = Set.new()
+    for f in prev.findings {
+        prev_fps.insert("${f.rule_id}|${f.fingerprint}")
+    }
+    let cur_fps: Set<str> = Set.new()
+    for f in cur.findings {
+        let k = "${f.rule_id}|${f.fingerprint}"
+        cur_fps.insert(k.clone())
+        if !prev_fps.contains(k) {
+            entries.push(bloodtest.model.DiffEntry {
+                kind: "finding_new",
+                key: f.rule_id.clone(),
+                detail: "[${f.severity}] ${f.title} (${f.file})",
+            })
+        }
+    }
+    for f in prev.findings {
+        if !include_transcripts && f.pillar == "transcript_secret_egress" { continue }
+        let k = "${f.rule_id}|${f.fingerprint}"
+        if !cur_fps.contains(k) {
+            entries.push(bloodtest.model.DiffEntry {
+                kind: "finding_resolved",
+                key: f.rule_id.clone(),
+                detail: "Resolved [${f.severity}] ${f.title} (${f.file})",
+            })
+        }
+    }
+
+    entries
+}
+
+/// Encode structured Report as pretty JSON.
+pub fn render_json(report: bloodtest.model.Report) -> str {
+    let raw = std.json.encode(report)
+    std.json.format_pretty(raw) catch { _ => raw }
+}
+
+priv fn sarif_location_uri(file: str) -> (str, str) {
+    if file.starts_with("~/") {
+        let rel = file[2..file.len()].clone()
+        return ("HOME", bloodtest.util.percent_encode_uri(rel))
+    }
+    if file.starts_with("/") {
+        let rel = file[1..file.len()].clone()
+        return ("ROOT", bloodtest.util.percent_encode_uri(rel))
+    }
+    ("SRCROOT", bloodtest.util.percent_encode_uri(file))
+}
+
+priv fn new_obj() -> std.json.ObjectBuilder {
+    let ks: Vec<str> = []
+    let vs: Vec<std.json.Value> = []
+    std.json.ObjectBuilder { keys: ks.items, values: vs.items }
+}
+
+/// Render OASIS SARIF 2.1.0 compliant JSON report (with GitHub Code Scanning security-severity).
+pub fn render_sarif(report: bloodtest.model.Report) -> str {
+    // Build deduplicated rules array
+    let seen_rules: Set<str> = Set.new()
+    let rules_vals: Vec<std.json.Value> = []
+
+    for f in report.findings {
+        if !seen_rules.insert(f.rule_id.clone()) { continue }
+        let sev = bloodtest.model.severity_from_str(f.severity)
+        let tags: Vec<std.json.Value> = []
+        tags.push(std.json.Value.Str { value: "security" })
+        for s in f.standards {
+            tags.push(std.json.Value.Str { value: s.clone() })
+        }
+
+        let props = new_obj()
+        props.push("security-severity", std.json.Value.Str { value: sev.sarif_score() })
+        props.push("tags", std.json.Value.List { items: tags.items })
+
+        let short_desc = new_obj()
+        short_desc.push("text", std.json.Value.Str { value: f.title.clone() })
+
+        let help_obj = new_obj()
+        help_obj.push("text", std.json.Value.Str { value: f.remediation.clone() })
+
+        let rule_obj = new_obj()
+        rule_obj.push("id", std.json.Value.Str { value: f.rule_id.clone() })
+        rule_obj.push("shortDescription", short_desc.finish())
+        rule_obj.push("help", help_obj.finish())
+        rule_obj.push("properties", props.finish())
+        rules_vals.push(rule_obj.finish())
+    }
+
+    // Build results array
+    let result_vals: Vec<std.json.Value> = []
+    for f in report.findings {
+        let sev = bloodtest.model.severity_from_str(f.severity)
+        let is_info_posture = f.rule_id == "skill-unsigned-oms"
+        let level_str = if is_info_posture { "none" } else { sev.sarif_level() }
+
+        let safe_file = bloodtest.util.sanitize_output(f.file, 260)
+        let safe_detail = bloodtest.util.sanitize_output(f.detail, 400)
+        let safe_match = bloodtest.util.sanitize_output(f.redacted_match, 120)
+        let uri_pair = sarif_location_uri(safe_file)
+
+        let art_loc = new_obj()
+        art_loc.push("uri", std.json.Value.Str { value: uri_pair.1 })
+        art_loc.push("uriBaseId", std.json.Value.Str { value: uri_pair.0 })
+
+        let start_line = if f.line == 0 { 1u64 } else { f.line }
+        let reg = new_obj()
+        reg.push("startLine", std.json.Value.from_u64(start_line))
+
+        let phys = new_obj()
+        phys.push("artifactLocation", art_loc.finish())
+        phys.push("region", reg.finish())
+
+        let loc = new_obj()
+        loc.push("physicalLocation", phys.finish())
+        let locs: Vec<std.json.Value> = [loc.finish()]
+
+        let msg = new_obj()
+        msg.push("text", std.json.Value.Str { value: "${safe_detail} [match: ${safe_match}; tier: ${f.evidence_tier}; occurrences: ${f.occurrences}]" })
+
+        let pfp = new_obj()
+        pfp.push("primaryLocationLineHash/v1", std.json.Value.Str { value: "${f.rule_id}:${f.fingerprint}" })
+
+        let rprops = new_obj()
+        rprops.push("evidenceTier", std.json.Value.Str { value: f.evidence_tier.clone() })
+        rprops.push("pillar", std.json.Value.Str { value: f.pillar.clone() })
+        rprops.push("occurrences", std.json.Value.from_u64(f.occurrences))
+
+        let res_obj = new_obj()
+        res_obj.push("ruleId", std.json.Value.Str { value: f.rule_id.clone() })
+        if is_info_posture {
+            res_obj.push("kind", std.json.Value.Str { value: "informational" })
+        }
+        res_obj.push("level", std.json.Value.Str { value: level_str })
+        res_obj.push("message", msg.finish())
+        res_obj.push("locations", std.json.Value.List { items: locs.items })
+        res_obj.push("partialFingerprints", pfp.finish())
+        res_obj.push("properties", rprops.finish())
+        result_vals.push(res_obj.finish())
+    }
+
+    let driver = new_obj()
+    driver.push("name", std.json.Value.Str { value: "bloodtest" })
+    driver.push("version", std.json.Value.Str { value: report.tool_version.clone() })
+    driver.push("informationUri", std.json.Value.Str { value: "https://github.com/Vaestro/bloodtest" })
+    driver.push("rules", std.json.Value.List { items: rules_vals.items })
+
+    let tool_obj = new_obj()
+    tool_obj.push("driver", driver.finish())
+
+    let base_ids = new_obj()
+    let home_desc = new_obj()
+    home_desc.push("description", {
+        let d = new_obj()
+        d.push("text", std.json.Value.Str { value: "User home directory" })
+        d.finish()
+    })
+    let src_desc = new_obj()
+    src_desc.push("description", {
+        let d = new_obj()
+        d.push("text", std.json.Value.Str { value: "Scanned workspace root" })
+        d.finish()
+    })
+    let root_desc = new_obj()
+    root_desc.push("description", {
+        let d = new_obj()
+        d.push("text", std.json.Value.Str { value: "Filesystem root" })
+        d.finish()
+    })
+    base_ids.push("HOME", home_desc.finish())
+    base_ids.push("SRCROOT", src_desc.finish())
+    base_ids.push("ROOT", root_desc.finish())
+
+    let run = new_obj()
+    run.push("tool", tool_obj.finish())
+    run.push("columnKind", std.json.Value.Str { value: "utf16CodeUnits" })
+    run.push("originalUriBaseIds", base_ids.finish())
+    run.push("results", std.json.Value.List { items: result_vals.items })
+
+    let runs: Vec<std.json.Value> = [run.finish()]
+    let root = new_obj()
+    root.push("$$schema", std.json.Value.Str { value: "https://json.schemastore.org/sarif-2.1.0.json" })
+    root.push("version", std.json.Value.Str { value: "2.1.0" })
+    root.push("runs", std.json.Value.List { items: runs.items })
+
+    let encoded = root.finish().encode()
+    std.json.format_pretty(encoded) catch { _ => encoded }
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let len = out.len()
+    let i = len
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+priv fn colorize(text: str, code: str, use_color: bool) -> str {
+    if !use_color { return text.clone() }
+    "\x1b[${code}m${text}\x1b[0m"
+}
+
+priv fn sev_badge(sev: str, use_color: bool) -> str {
+    match sev {
+        "CRITICAL" => colorize("[CRIT]", "1;31", use_color),
+        "HIGH" => colorize("[HIGH]", "31", use_color),
+        "MEDIUM" => colorize("[MED ]", "33", use_color),
+        "LOW" => colorize("[LOW ]", "36", use_color),
+        _ => colorize("[INFO]", "90", use_color),
+    }
+}
+
+priv fn tier_short(tier: str) -> str {
+    match tier {
+        "CONFIRMED_TRANSMITTED" => "TRANSMITTED",
+        "ACTIVE_ON_DISK" => "ACTIVE     ",
+        _ => "DORMANT    ",
+    }
+}
+
+/// Render a clean, aligned, screenshot-ready redacted terminal scorecard.
+pub fn render_scorecard(report: bloodtest.model.Report, no_color: bool, show_all: bool) -> str {
+    let c = !no_color
+    let s = report.summary
+    let out = std.bytes.Bytes.with_capacity(4096)
+
+    let rule_line = "========================================================================\n"
+    let thin_line = "------------------------------------------------------------------------\n"
+
+    out.push_str("\n")
+    out.push_str(colorize(rule_line, "90", c))
+    out.push_str("  ")
+    out.push_str(colorize("BLOODTEST", "1;37", c))
+    out.push_str(" v${report.tool_version}  |  Zero-Network AI Stack Security Audit\n")
+    out.push_str("  Mode: ")
+    out.push_str(colorize("No Net capability declared", "32", c))
+    if report.pure_read_only {
+        out.push_str("  |  Default scan: 0 subprocesses\n")
+    } else {
+        out.push_str("  |  CIS --posture enabled\n")
+    }
+    out.push_str(colorize(rule_line, "90", c))
+
+    // Summary scorecard bar
+    let dur_str = if s.duration_ms >= 1000 {
+        "${s.duration_ms / 1000}.${(s.duration_ms % 1000) / 100}s"
+    } else {
+        "${s.duration_ms}ms"
+    }
+    out.push_str("\n  SUMMARY\n")
+    out.push_str("  Severity : ")
+    out.push_str(colorize("CRIT ${s.critical}", if s.critical > 0 { "1;31" } else { "32" }, c))
+    out.push_str("  |  ")
+    out.push_str(colorize("HIGH ${s.high}", if s.high > 0 { "31" } else { "32" }, c))
+    out.push_str("  |  ")
+    out.push_str(colorize("MED ${s.medium}", if s.medium > 0 { "33" } else { "32" }, c))
+    out.push_str("  |  LOW ${s.low}  |  INFO ${s.info}\n")
+    out.push_str("  Evidence : ACTIVE_ON_DISK ${s.active_on_disk}  |  PRESENT_OR_DORMANT ${s.present_or_dormant}\n")
+    out.push_str("  Coverage : ${s.files_scanned} files (${bloodtest.util.format_bytes(s.bytes_scanned)}) in $dur_str")
+    if s.permission_denied_count > 0 {
+        out.push_str("  |  ${s.permission_denied_count} permission-denied")
+    }
+    out.push_str("\n")
+    out.push_str("  Supply   : ${s.skills_pinned} hashed configs/skills (${s.skills_signed_oms} with .oms.sig)  |  ${s.mcp_servers} MCP servers\n")
+
+    // Provider transcript storage table
+    if report.provider_storage.len() > 0 {
+        out.push_str("\n")
+        out.push_str(colorize(thin_line, "90", c))
+        out.push_str("  LOCAL TRANSCRIPT SCAN COVERAGE (Redacted)\n")
+        out.push_str("  Provider               Scanned        Skipped        Unique  Hits\n")
+        for p in report.provider_storage {
+            if p.files_scanned == 0 && p.files_skipped == 0 { continue }
+            let name_col = pad_right(p.provider, 22)
+            let scan_col = pad_right(bloodtest.util.format_bytes(p.bytes_scanned), 14)
+            let skip_col = pad_right(bloodtest.util.format_bytes(p.bytes_skipped), 14)
+            let uniq_col = pad_right("${p.unique_secrets}", 7)
+            out.push_str("  $name_col $scan_col $skip_col $uniq_col ${p.total_occurrences}\n")
+        }
+    }
+
+    // Telemetry opt-out posture matrix
+    if report.opt_out_matrix.len() > 0 {
+        out.push_str("\n")
+        out.push_str(colorize(thin_line, "90", c))
+        out.push_str("  TELEMETRY OPT-OUT POSTURE\n")
+        for row in report.opt_out_matrix {
+            let tcol = pad_right(row.tool, 22)
+            let scol = pad_right(row.status, 16)
+            let colored_status = match row.status {
+                "OPTED_OUT" => colorize(scol, "32", c),
+                "NOT_DETECTED" => colorize(scol, "90", c),
+                _ => colorize(scol, "33", c),
+            }
+            out.push_str("  $tcol $colored_status ${row.control}\n")
+        }
+    }
+
+    // Optional CIS macOS posture
+    if report.posture_checks.len() > 0 {
+        out.push_str("\n")
+        out.push_str(colorize(thin_line, "90", c))
+        out.push_str("  HOST POSTURE (--posture)\n")
+        for pc in report.posture_checks {
+            let id_col = pad_right(pc.check_id, 18)
+            let st_col = pad_right(pc.status, 28)
+            out.push_str("  $id_col $st_col ${pc.control}\n")
+        }
+    }
+
+    // Optional --diff section
+    if report.diff_entries.len() > 0 {
+        out.push_str("\n")
+        out.push_str(colorize(thin_line, "90", c))
+        out.push_str("  DRIFT SINCE BASELINE (--diff)\n")
+        for d in report.diff_entries {
+            let kcol = pad_right(d.kind, 18)
+            let safe_d = bloodtest.util.sanitize_output(d.detail, 140)
+            out.push_str("  $kcol $safe_d\n")
+        }
+    }
+
+    // Prioritized findings list
+    out.push_str("\n")
+    out.push_str(colorize(thin_line, "90", c))
+    out.push_str("  FINDINGS (${report.findings.len()} total, strictly redacted)\n")
+    if report.findings.len() == 0 {
+        out.push_str("  ")
+        out.push_str(colorize("CLEAN: No security findings detected.", "32", c))
+        out.push_str("\n")
+    } else {
+        let max_show: u64 = if show_all { report.findings.len() } else { 25u64 }
+        let shown: u64 = 0
+        for f in report.findings {
+            if shown >= max_show { break }
+            let badge = sev_badge(f.severity, c)
+            let tier = tier_short(f.evidence_tier)
+            let safe_file = bloodtest.util.sanitize_output(f.file, 90)
+            let safe_match = bloodtest.util.sanitize_output(f.redacted_match, 64)
+            let occ_tag = if f.occurrences > 1 { " (x${f.occurrences})" } else { "" }
+            let loc_str = if f.line > 0 { "${safe_file}:${f.line}" } else { safe_file }
+            out.push_str("  $badge $tier  ${f.rule_id}$occ_tag\n")
+            out.push_str("         File  : $loc_str\n")
+            out.push_str("         Match : $safe_match  [fp:${f.fingerprint}]\n")
+            out.push_str("         Fix   : ${f.remediation}\n")
+            shown += 1
+        }
+        if report.findings.len() > shown {
+            let rem = report.findings.len() - shown
+            out.push_str("\n  ... $rem additional findings omitted from scorecard (pass --all, --json, or --sarif to view all)\n")
+        }
+    }
+
+    out.push_str("\n")
+    out.push_str(colorize(rule_line, "90", c))
+    out.push_str("  Verify zero-network binary: otool -L ./bloodtest && nm -u ./bloodtest | grep -E 'socket|connect'\n")
+    out.push_str(colorize(rule_line, "90", c))
+    out.to_str() catch { _ => "bloodtest: failed to format scorecard\n" }
+}

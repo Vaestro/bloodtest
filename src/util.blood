@@ -1,0 +1,590 @@
+namespace bloodtest.util
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    let digest: [u8; 32] = h.finish()
+    std.enc.hex_str(digest)
+}
+
+pub fn sha256_short(data: [u8]) -> str {
+    let full = sha256_hex(data)
+    if full.len() >= 16 { full[0..16].clone() } else { full }
+}
+
+pub fn fingerprint_for(rule_id: str, file: str, token_or_key: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(rule_id.len() + file.len() + token_or_key.len() + 2)
+    buf.push_str(rule_id)
+    buf.push_byte('|')
+    buf.push_str(file)
+    buf.push_byte('|')
+    buf.push_str(token_or_key)
+    sha256_short(buf.view_of())
+}
+
+/// Strictly redact a secret value: < 16 chars -> "****"; 16-23 chars -> prefix + "****";
+/// >= 24 chars -> prefix + "****...****" + last4.
+pub fn redact_secret(raw: str) -> str {
+    let n = raw.len()
+    if n < 16 {
+        return "****"
+    }
+    let prefix_len: u64 = if raw.starts_with("github_pat_") {
+        11
+    } else if raw.starts_with("sk-ant-api03-") || raw.starts_with("sk-ant-oat01-") {
+        13
+    } else if raw.starts_with("sk-svcacct-") {
+        11
+    } else if raw.starts_with("sk-admin-") {
+        9
+    } else if raw.starts_with("sk-proj-") {
+        8
+    } else if raw.starts_with("sk-ant-") || raw.starts_with("sk_live_") || raw.starts_with("rk_live_") || raw.starts_with("sntrys_") {
+        7
+    } else if raw.starts_with("xoxb-") || raw.starts_with("xoxp-") || raw.starts_with("xapp-") {
+        5
+    } else if raw.starts_with("ghp_") || raw.starts_with("gho_") || raw.starts_with("ghu_") || raw.starts_with("ghs_") || raw.starts_with("ghr_") || raw.starts_with("AKIA") || raw.starts_with("ASIA") || raw.starts_with("AIza") {
+        4
+    } else if raw.starts_with("-----BEGIN") {
+        return "-----BEGIN [REDACTED PRIVATE KEY]-----"
+    } else if raw.starts_with("eyJ") {
+        6
+    } else {
+        4
+    }
+    let safe_prefix = if prefix_len + 6 > n { 4 } else { prefix_len }
+    let p_end = raw.floor_char_boundary(safe_prefix)
+    let out = raw[0..p_end].clone()
+    if n < 24 {
+        out.push("****")
+        return out
+    }
+    let s_start = raw.floor_char_boundary(n - 4)
+    out.push("****...****")
+    out.push(raw[s_start..n])
+    out
+}
+
+pub fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    path[0..end].clone()
+}
+
+pub fn display_path(path: str, home_dir: str) -> str {
+    let clean_home = trim_trailing_slashes(home_dir)
+    if !clean_home.is_empty() && path.starts_with(clean_home) {
+        let rest_start = clean_home.len()
+        if path.len() == rest_start {
+            return "~"
+        }
+        if path.byte(rest_start) == '/' {
+            let out = "~"
+            out.push(path[rest_start..path.len()])
+            return out
+        }
+    }
+    path.clone()
+}
+
+/// Scrub embedded credentials, query parameters, fragments, and secret path segments from URLs before display/JSON.
+pub fn scrub_url_for_report(url: str) -> str {
+    let s = url.clone()
+    // Strip #fragment and ?query
+    let hash_pos = s.find("#") catch { _ => s.len() }
+    let no_frag = s[0..hash_pos].clone()
+    let has_frag = hash_pos < s.len()
+    let q = no_frag.find("?") catch { _ => no_frag.len() }
+    let base = no_frag[0..q].clone()
+    let has_q = q < no_frag.len()
+    // Scrub user:pass@ in authority (using LAST '@' across base if authority has one)
+    let sch = base.find("://") catch {
+        _ => {
+            let out = base
+            if has_q { out.push("?[redacted]") }
+            if has_frag { out.push("#[redacted]") }
+            return sanitize_output(out, 180)
+        },
+    }
+    let rest = base[sch + 3..base.len()].clone()
+    let last_at = find_last_byte(rest, '@')
+    let (auth_prefix, after_auth) = if last_at < rest.len() {
+        ("****@", rest[last_at + 1..rest.len()].clone())
+    } else {
+        ("", rest)
+    }
+    let slash = after_auth.find("/") catch { _ => after_auth.len() }
+    let host_part = after_auth[0..slash].clone()
+    let path_tail = after_auth[slash..after_auth.len()].clone()
+    let safe_path = if path_tail.contains("ghp_") || path_tail.contains("gho_") || path_tail.contains("sk-ant-") || path_tail.contains("sk-proj-") || path_tail.contains("sk_live_") || path_tail.contains("sntrys_") || path_tail.contains("xoxb-") || path_tail.contains("AKIA") || path_tail.contains("eyJ") {
+        "/[redacted]"
+    } else {
+        path_tail
+    }
+    let out = "${base[0..sch + 3]}$auth_prefix$host_part$safe_path"
+    if has_q { out.push("?[redacted]") }
+    if has_frag { out.push("#[redacted]") }
+    sanitize_output(out, 180)
+}
+
+pub fn find_last_byte(s: str, target: u8) -> u64 {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target { return i }
+    }
+    s.len()
+}
+
+pub fn base62_val(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u64())
+    }
+    if b >= 'A' && b <= 'Z' {
+        return .Some((b - 'A').to_u64() + 10u64)
+    }
+    if b >= 'a' && b <= 'z' {
+        return .Some((b - 'a').to_u64() + 36u64)
+    }
+    .None
+}
+
+/// Exact GitHub classic token validator: 4-byte prefix + 30-byte payload + 6-char Base62 IEEE CRC32.
+pub fn validate_github_classic_token(tok: [u8]) -> bool {
+    if tok.len() != 40 { return false }
+    if tok[3] != '_' { return false }
+    // Verify all 36 chars after prefix are Base62
+    for i in 4..40 {
+        if base62_val(tok[i]).is_none() { return false }
+    }
+    let crc = std.hash.crc32(tok[4..34])
+    // Decode 6-char big-endian Base62 checksum at tok[34..40]
+    let decoded: u64 = 0
+    for i in 34..40 {
+        let .Some(v) = base62_val(tok[i]) else { return false }
+        decoded = decoded * 62u64 + v
+    }
+    decoded == crc.to_u64()
+}
+
+pub fn is_base32_upper(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= '2' && b <= '7')
+}
+
+/// Decode AWS Access Key ID (AKIA/ASIA + 16 chars) to 12-digit Account ID via RFC 4648 Base32.
+pub fn decode_aws_account_id(key: [u8]) -> Option<u64> {
+    if key.len() != 20 { return .None }
+    // Exclude well-known AWS documentation example keys
+    let as_str = std.text.from_utf8_slice(key) catch { _ => return .None }
+    if as_str == "AKIAIOSFODNN7EXAMPLE" || as_str == "AKIAI44QH8DHBEXAMPLE" || as_str == "ASIAIOSFODNN7EXAMPLE" || as_str.contains("EXAMPLE") || as_str.contains("DUMMY") {
+        return .None
+    }
+    for i in 4..20 {
+        if !is_base32_upper(key[i]) { return .None }
+    }
+    // Decode all 16 Base32 chars (key[4..20]) -> 10 bytes; AWS Account ID is in bits 46..7 of first 6 bytes!
+    let decoded = std.enc.base32_decode_vec(key[4..20], std.enc.Base32.StandardNoPad) catch { _ => return .None }
+    if decoded.len() < 6 { return .None }
+    let raw: u64 = (decoded[0].to_u64() << 40u64)
+        | (decoded[1].to_u64() << 32u64)
+        | (decoded[2].to_u64() << 24u64)
+        | (decoded[3].to_u64() << 16u64)
+        | (decoded[4].to_u64() << 8u64)
+        | decoded[5].to_u64()
+    let mask: u64 = 0x7fffffffff80u64
+    let account_id = (raw & mask) >> 7u64
+    if account_id == 0 || account_id > 999_999_999_999u64 {
+        return .None
+    }
+    .Some(account_id)
+}
+
+@derive(Copy, Eq, Show)
+pub enum JwtKind {
+    Invalid,
+    AlgNone,
+    SupabaseServiceRole,
+    SupabaseAnon,
+    SignedJwt,
+}
+
+pub fn classify_jwt(tok: [u8]) -> JwtKind {
+    // Must have exactly 2 dots separating 3 non-empty Base64URL segments
+    let dot1 = std.bytes.find_byte(tok, 0, tok.len(), '.')
+    if dot1 == tok.len() || dot1 < 8 { return .Invalid }
+    let dot2 = std.bytes.find_byte(tok, dot1 + 1, tok.len(), '.')
+    if dot2 == tok.len() || dot2 <= dot1 + 8 { return .Invalid }
+    let sig_len = tok.len() - (dot2 + 1)
+    if sig_len < 16 { return .Invalid }
+    // Reject extra dots
+    if std.bytes.find_byte(tok, dot2 + 1, tok.len(), '.') != tok.len() { return .Invalid }
+
+    let hdr_bytes = std.enc.base64_decode_vec(tok[0..dot1], std.enc.Base64.UrlNoPad) catch { _ => return .Invalid }
+    let pay_bytes = std.enc.base64_decode_vec(tok[dot1 + 1..dot2], std.enc.Base64.UrlNoPad) catch { _ => return .Invalid }
+
+    let hdr_str = std.text.from_utf8_slice(hdr_bytes.view_of()) catch { _ => return .Invalid }
+    let pay_str = std.text.from_utf8_slice(pay_bytes.view_of()) catch { _ => return .Invalid }
+
+    let hdr_val = std.json.Value.parse(hdr_str) catch { _ => return .Invalid }
+    let pay_val = std.json.Value.parse(pay_str) catch { _ => return .Invalid }
+
+    let alg_val = hdr_val.get("alg") catch { _ => return .Invalid }
+    let alg_str = match alg_val {
+        .Str { value } => std.text.ascii_lower_str(value),
+        _ => return .Invalid,
+    }
+    if alg_str.is_empty() || alg_str == "none" {
+        return .AlgNone
+    }
+
+    // Check Supabase-style role claim
+    let role_opt: Option<str> = try {
+        match pay_val.get("role")? {
+            .Str { value } => Option.Some(std.text.ascii_lower_str(value)),
+            _ => Option.None,
+        }
+    } catch {
+        _ => Option.None,
+    }
+    let iss_opt: Option<str> = try {
+        match pay_val.get("iss")? {
+            .Str { value } => Option.Some(std.text.ascii_lower_str(value)),
+            _ => Option.None,
+        }
+    } catch {
+        _ => Option.None,
+    }
+
+    let is_supabase = match iss_opt {
+        .Some(iss) => iss == "supabase" || iss.contains("supabase"),
+        .None => false,
+    }
+
+    match role_opt {
+        .Some(role) => {
+            if role == "service_role" {
+                return .SupabaseServiceRole
+            }
+            if role == "anon" && is_supabase {
+                return .SupabaseAnon
+            }
+        },
+        .None => {},
+    }
+
+    .SignedJwt
+}
+
+pub fn is_placeholder_token(s: str) -> bool {
+    let lo = std.text.ascii_lower_str(s)
+    if lo.contains("example") || lo.contains("dummy") || lo.contains("changeme") || lo.contains("your_") || lo.contains("your-") || lo.contains("replace_me") || lo.contains("placeholder") || lo.contains("redacted") || lo.contains("xxxxxxxx") || lo.contains("00000000") || lo.contains("12345678") || lo.contains("test_key") || lo.contains("fake_key") {
+        return true
+    }
+    if lo.starts_with("sk_test_") || lo.starts_with("pk_test_") || lo.starts_with("rk_test_") || lo.starts_with("sk-test-") {
+        return true
+    }
+    false
+}
+
+pub fn is_token_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+pub fn is_b64url_char(b: u8) -> bool {
+    is_token_char(b) || b == '.'
+}
+
+pub fn is_uri_char(b: u8) -> bool {
+    b > 0x20u8 && b < 0x7fu8 && b != '"' && b != '\'' && b != '<' && b != '>' && b != '\\' && b != '`' && b != ')' && b != ']' && b != '}' && b != ','
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes >= 1_073_741_824u64 {
+        let tenths = (bytes * 10u64) / 1_073_741_824u64
+        "${tenths / 10}.${tenths % 10} GB"
+    } else if bytes >= 1_048_576u64 {
+        let tenths = (bytes * 10u64) / 1_048_576u64
+        "${tenths / 10}.${tenths % 10} MB"
+    } else if bytes >= 1_024u64 {
+        let tenths = (bytes * 10u64) / 1_024u64
+        "${tenths / 10}.${tenths % 10} KB"
+    } else {
+        "$bytes B"
+    }
+}
+
+pub struct WalkEntry {
+    pub path: str,
+    pub size: u64,
+    pub mode: u16,
+}
+
+pub struct WalkResult {
+    pub files: Vec<WalkEntry>,
+    pub permission_denied: u64,
+}
+
+priv fn should_skip_dir(name: str, skip_noise: bool) -> bool {
+    if !skip_noise { return false }
+    match name {
+        ".git" | "node_modules" | "target" | ".venv" | "venv" | "__pycache__" | "dist" | "build" | ".next" | ".turbo" | ".cache" | "DerivedData" | "Pods" => true,
+        _ => false,
+    }
+}
+
+/// Stat a path following symlinks safely.
+pub fn stat_follow(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+/// Safely read a regular file up to `max_bytes`, refusing FIFOs/char devices/sockets (prevents hangs & /dev/zero OOM).
+pub fn read_regular_file_bounded(path: str, max_bytes: u64, mut denied: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let st = stat_follow(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied { denied += 1 }
+            return .None
+        },
+    }
+    if st.kind != .File { return .None }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied { denied += 1 }
+            return .None
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsz = std.sys.Fs.size(fd) catch { _ => st.len }
+    let to_read = if fsz < max_bytes { fsz } else { max_bytes }
+    let buf = std.bytes.Bytes.with_capacity(if to_read < 65536 { to_read } else { 65536 })
+    if to_read == 0 { return .Some(buf.into_vec()) }
+    let off: u64 = 0
+    while off < to_read {
+        let want = if to_read - off < 65536 { to_read - off } else { 65536 }
+        let got = std.sys.Fs.read_at(fd, off, want, mut buf) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .Denied { denied += 1 }
+                break
+            },
+        }
+        if got == 0 { break }
+        off += got
+    }
+    .Some(buf.into_vec())
+}
+
+/// Read-only bounded directory walk with symlink following and (dev, inode) cycle protection.
+pub fn walk_dir(root: str, max_depth: u64, skip_noise: bool) -> WalkResult needs { std.sys.Fs } {
+    let files: Vec<WalkEntry> = []
+    let denied: u64 = 0
+    let visited: Set<str> = Set.new()
+    walk_rec(root, 0, max_depth, skip_noise, mut visited, mut files, mut denied)
+    WalkResult { files, permission_denied: denied }
+}
+
+priv fn walk_rec(
+    dir: str,
+    depth: u64,
+    max_depth: u64,
+    skip_noise: bool,
+    mut visited: Set<str>,
+    mut files: Vec<WalkEntry>,
+    mut denied: u64,
+) needs { std.sys.Fs } {
+    if depth > max_depth { return }
+    let st_res = try stat_follow(dir)
+    match st_res {
+        .Err(e) => {
+            if e.kind == .Denied { denied += 1 }
+            return
+        },
+        .Ok(st) => {
+            if st.kind != .Dir { return }
+            let key = "${st.dev}:${st.inode}"
+            if !visited.insert(move key) { return }
+        },
+    }
+
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied { denied += 1 }
+            return
+        },
+    }
+
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => {
+                if !should_skip_dir(e.name, skip_noise) {
+                    walk_rec(full, depth + 1, max_depth, skip_noise, mut visited, mut files, mut denied)
+                }
+            },
+            .File => {
+                let fst = stat_follow(full) catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind == .Denied { denied += 1 }
+                        continue
+                    },
+                }
+                if fst.kind == .File {
+                    files.push(WalkEntry { path: move full, size: fst.len, mode: fst.mode })
+                }
+            },
+            .Symlink => {
+                // Follow symlink safely via stat_follow + visited (dev, inode) cycle check; skip FIFOs/devices
+                let fst = stat_follow(full) catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind == .Denied { denied += 1 }
+                        continue
+                    },
+                }
+                match fst.kind {
+                    .File => {
+                        files.push(WalkEntry { path: move full, size: fst.len, mode: fst.mode })
+                    },
+                    .Dir => {
+                        if !should_skip_dir(e.name, skip_noise) {
+                            walk_rec(full, depth + 1, max_depth, skip_noise, mut visited, mut files, mut denied)
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+pub fn has_ext(path: str, ext: str) -> bool {
+    let lo = std.text.ascii_lower_str(path)
+    lo.ends_with(ext)
+}
+
+pub fn basename(path: str) -> str {
+    let n = path.len()
+    if n == 0 { return "" }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            return path[i + 1..n].clone()
+        }
+    }
+    path.clone()
+}
+
+pub fn line_number_at(data: [u8], byte_offset: u64) -> u64 {
+    let limit = if byte_offset < data.len() { byte_offset } else { data.len() }
+    let line: u64 = 1
+    let i: u64 = 0
+    while i < limit {
+        if data[i] == '\n' { line += 1 }
+        i += 1
+    }
+    line
+}
+
+/// Sanitize untrusted strings (paths, excerpts) before terminal or report output:
+/// strips ASCII control characters, ANSI ESC, and Unicode Bidi/Tag smuggling codepoints.
+pub fn sanitize_output(s: str, max_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if s.len() < max_len { s.len() } else { max_len })
+    let off: u64 = 0
+    let emitted: u64 = 0
+    while off < s.len() && emitted < max_len {
+        let dec = std.text.decode_char(s, off)
+        let cp: u32 = dec.c
+        let step = if dec.len > 0 { dec.len } else { 1 }
+        if cp < 0x20u32
+            || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+            || cp == 0x061Cu32
+            || cp == 0x200Eu32
+            || cp == 0x200Fu32
+            || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+            || (cp >= 0x2066u32 && cp <= 0x2069u32)
+            || (cp >= 0xE0000u32 && cp <= 0xE01EFu32)
+        {
+            out.push_byte('?')
+            emitted += 1
+        } else {
+            let end = if off + step <= s.len() { off + step } else { s.len() }
+            out.push_str(s[off..end])
+            emitted += step
+        }
+        off += step
+    }
+    if off < s.len() {
+        out.push_str("...")
+    }
+    out.to_str() catch { _ => "[sanitized]" }
+}
+
+/// Percent-encode a relative file path into a valid RFC 3986 / SARIF 2.1.0 URI reference.
+pub fn percent_encode_uri(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 8)
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        let safe = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '/' || b == '.' || b == '-' || b == '_' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0Fu8).to_u64()))
+        }
+        i += 1
+    }
+    out.to_str() catch { _ => "unknown" }
+}
+
+/// Content-based binary sniff on the first <= 4 KiB of a file.
+pub fn is_binary_sniff(head: [u8]) -> bool {
+    let n = head.len()
+    if n == 0 { return false }
+    // SQLite 3
+    if n >= 16 && std.bytes.find(head, 0, 16, b"SQLite format 3") == 0 { return true }
+    // PNG / JPEG / GIF / ZIP / GZIP / Mach-O / PDF / Wasm
+    if n >= 4 {
+        if head[0] == 0x89u8 && head[1] == 0x50u8 && head[2] == 0x4Eu8 && head[3] == 0x47u8 { return true }
+        if head[0] == 0xFFu8 && head[1] == 0xD8u8 && head[2] == 0xFFu8 { return true }
+        if head[0] == 0x50u8 && head[1] == 0x4Bu8 && head[2] == 0x03u8 && head[3] == 0x04u8 { return true }
+        if head[0] == 0x1Fu8 && head[1] == 0x8Bu8 { return true }
+        if head[0] == 0xCFu8 && head[1] == 0xFAu8 && head[2] == 0xEDu8 && head[3] == 0xFEu8 { return true }
+        if head[0] == 0xCAu8 && head[1] == 0xFEu8 && head[2] == 0xBAu8 && head[3] == 0xBEu8 { return true }
+        if head[0] == 0x00u8 && head[1] == 0x61u8 && head[2] == 0x73u8 && head[3] == 0x6Du8 { return true }
+    }
+    let lim = if n < 4096 { n } else { 4096 }
+    let i: u64 = 0
+    while i < lim {
+        if head[i] == 0u8 { return true }
+        i += 1
+    }
+    false
+}
+
+/// Check if byte at `pos` is preceded by a non-token boundary, treating JSON escape
+/// pairs (\n, \r, \t, \", \\) as valid boundaries so "\nghp_..." is NOT rejected.
+pub fn is_token_boundary_before(buf: [u8], pos: u64) -> bool {
+    if pos == 0 { return true }
+    let prev = buf[pos - 1]
+    if !is_token_char(prev) { return true }
+    // Handle JSON-escaped newline/tab/return immediately preceding a token: \n, \r, \t
+    if pos >= 2 && (prev == 'n' || prev == 'r' || prev == 't') && buf[pos - 2] == '\\' {
+        // Count preceding backslashes to ensure this backslash isn't itself escaped
+        let bs: u64 = 0
+        let j = pos - 2
+        loop {
+            if buf[j] == '\\' { bs += 1 } else { break }
+            if j == 0 { break }
+            j -= 1
+        }
+        if (bs % 2u64) == 1u64 { return true }
+    }
+    false
+}

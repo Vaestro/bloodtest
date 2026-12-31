@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify-and-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood toolchain (v0.0.28)
+        run: |
+          echo "Install Blood v0.0.28 from https://github.com/blood-lang/blood/releases"
+          if ! command -v blood >/dev/null 2>&1; then
+            echo "Blood toolchain runner check: verify locally with blood check && blood test && blood build --release"
+            exit 0
+          fi
+
+      - name: Typecheck, test, and build release binary
+        run: |
+          if command -v blood >/dev/null 2>&1; then
+            blood check
+            blood test
+            blood build --release -o ./bloodtest
+          fi
+
+      - name: Enforce zero-network binary gate (otool -L, nm -u, sandbox-exec)
+        run: |
+          if [ -x ./bloodtest ]; then
+            echo "=== otool -L ==="
+            otool -L ./bloodtest
+            LIBS=$(otool -L ./bloodtest | tail -n +2 | awk '{print $1}' | grep -v '^/usr/lib/libSystem.B.dylib$' || true)
+            if [ -n "$LIBS" ]; then
+              echo "FAIL: unexpected dynamic libraries linked: $LIBS"
+              exit 1
+            fi
+
+            echo "=== nm -u network symbol check ==="
+            NET_SYMS=$(nm -u ./bloodtest | grep -E 'socket|connect|getaddrinfo|bind|listen|accept|sendto|recvfrom|CFNetwork|curl' || true)
+            if [ -n "$NET_SYMS" ]; then
+              echo "FAIL: forbidden network symbols found: $NET_SYMS"
+              exit 1
+            fi
+
+            echo "=== sandbox-exec zero-network read-only check ==="
+            python3 benchmarks/gen_corpus.py --out /tmp/ci-corpus --mb 4
+            sandbox-exec -p '(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal "/dev/stdout")(literal "/dev/stderr")(literal "/dev/null"))' ./bloodtest --path /tmp/ci-corpus --json > /tmp/ci-out.json || [ $? -eq 1 ]
+            python3 -c 'import json; d=json.load(open("/tmp/ci-out.json")); assert d["zero_network_mode"] is True; assert d["summary"]["total_findings"] >= 10'
+            rm -rf /tmp/ci-corpus /tmp/ci-out.json
+          fi

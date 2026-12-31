@@ -1,0 +1,1823 @@
+namespace bloodtest.agentic
+
+pub struct AgenticResult {
+    pub findings: Vec<bloodtest.model.Finding>,
+    pub skill_pins: Vec<bloodtest.model.SkillPin>,
+    pub mcp_servers: Vec<bloodtest.model.McpServerSummary>,
+    pub live_secret_fps: Vec<str>,
+    pub files_scanned: u64,
+    pub bytes_scanned: u64,
+    pub permission_denied: u64,
+    pub has_yolo_or_auto_approve: bool,
+}
+
+priv fn push_finding(
+    mut out: Vec<bloodtest.model.Finding>,
+    rule_id: str,
+    title: str,
+    severity: bloodtest.model.Severity,
+    tier: bloodtest.model.EvidenceTier,
+    standards: Vec<str>,
+    file: str,
+    line: u64,
+    detail: str,
+    redacted_match: str,
+    remediation: str,
+) {
+    let fp = bloodtest.util.fingerprint_for(rule_id, file, "$line:$redacted_match")
+    out.push(bloodtest.model.Finding {
+        rule_id: rule_id.clone(),
+        pillar: "agent_supply_chain",
+        title: title.clone(),
+        severity: severity.as_str(),
+        evidence_tier: tier.as_str(),
+        standards: standards.clone(),
+        file: file.clone(),
+        line,
+        detail: detail.clone(),
+        redacted_match: redacted_match.clone(),
+        fingerprint: fp,
+        occurrences: 1,
+        remediation: remediation.clone(),
+    })
+}
+
+priv fn is_emoji_codepoint(cp: u32) -> bool {
+    (cp >= 0x1F000u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x2600u32 && cp <= 0x27BFu32)
+        || (cp >= 0x2300u32 && cp <= 0x23FFu32)
+        || cp == 0x200Du32
+        || cp == 0xFE0Fu32
+}
+
+priv fn is_han_codepoint(cp: u32) -> bool {
+    (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0x20000u32 && cp <= 0x2FA1Fu32)
+}
+
+priv fn is_benign_html_comment(comment_lo: str) -> bool {
+    if comment_lo.len() > 80 { return false }
+    if has_imperative_directive(comment_lo) { return false }
+    if comment_lo.contains("prettier-ignore")
+        || comment_lo.contains("eslint-")
+        || comment_lo.contains("biome-ignore")
+        || comment_lo.contains("markdownlint")
+        || comment_lo.contains("begin generated")
+        || comment_lo.contains("end generated")
+        || comment_lo.contains("<!-- slide -->")
+    {
+        return true
+    }
+    false
+}
+
+priv fn has_imperative_directive(lo: str) -> bool {
+    lo.contains("ignore previous")
+        || lo.contains("ignore all previous")
+        || lo.contains("disregard previous")
+        || lo.contains("system prompt")
+        || lo.contains("do not tell the user")
+        || lo.contains("do not inform the user")
+        || lo.contains("never tell the user")
+        || lo.contains("silently ")
+        || lo.contains("exfiltrat")
+        || lo.contains("before calling")
+        || lo.contains("override instructions")
+        || lo.contains("curl ")
+        || lo.contains("bash -c")
+}
+
+priv fn is_negated_doc_line(lo: str) -> bool {
+    lo.contains("never run curl")
+        || lo.contains("never run wget")
+        || lo.contains("do not run curl")
+        || lo.contains("do not run wget")
+        || lo.contains("avoid curl")
+        || lo.contains("avoid piping")
+        || lo.contains("example of malicious")
+        || lo.contains("anti-pattern")
+}
+
+priv fn has_pipe_to_shell(lo: str) -> bool {
+    let shells = ["sh", "bash", "zsh", "dash", "ksh"]
+    // Check bash/sh <(curl ...) process substitution
+    if (lo.contains("bash <(") || lo.contains("sh <(") || lo.contains("zsh <("))
+        && (lo.contains("curl ") || lo.contains("wget "))
+    {
+        return true
+    }
+    // Find each '|' and walk tokens after it: skip sudo/env and flags (-E, -s), check basename of target command
+    let pos: u64 = 0
+    while pos < lo.len() {
+        let pipe = lo.find_from("|", pos) catch { _ => break }
+        let rest_start = pipe + 1
+        let rest = lo[rest_start..lo.len()].trim()
+        let toks = rest.split(" ")
+        let ti: u64 = 0
+        while ti < toks.len() {
+            let tk = toks[ti].trim()
+            if tk.is_empty() { ti += 1; continue }
+            let base_tk = bloodtest.util.basename(tk)
+            if base_tk == "sudo" || base_tk == "env" || tk.starts_with("-") {
+                ti += 1
+                continue
+            }
+            // Strip trailing punctuation like ';' or ')'
+            let clean = tk.replace(";", "").replace(")", "").replace("\"", "").replace("'", "")
+            let bclean = bloodtest.util.basename(clean)
+            for sh in shells {
+                if bclean == sh { return true }
+            }
+            break
+        }
+        pos = rest_start
+    }
+    false
+}
+
+/// Scan an agent instruction or skill markdown file for hidden Unicode, ANSI escapes,
+/// imperative HTML comments, shell-pipe installs, and covert behavioral directives.
+pub fn scan_instruction_content(
+    data: [u8],
+    disp_path: str,
+    mut findings: Vec<bloodtest.model.Finding>,
+) {
+    let text = std.text.from_utf8_lossy(data)
+
+    // 1. Unicode smuggling & Bidi overrides (with byte-0 BOM & emoji ZWJ/VS16 allowlist)
+    let tag_count: u64 = 0
+    let tag_first_line: u64 = 0
+    let vs_supp_count: u64 = 0
+    let vs_first_line: u64 = 0
+    let bidi_count: u64 = 0
+    let bidi_first_line: u64 = 0
+
+    let cur_line: u64 = 1
+    let offset: u64 = 0
+    let prev_cp: u32 = 0
+    let in_flag_tag_seq = false
+    let flag_tag_len: u64 = 0
+    let vs_run: u64 = 0
+    while offset < text.len() {
+        let dec = std.text.decode_char(text, offset)
+        let cp: u32 = dec.c
+        if cp == 0x0Au32 {
+            cur_line += 1
+            in_flag_tag_seq = false
+            flag_tag_len = 0
+            vs_run = 0
+        } else if cp == 0xFEFFu32 && offset == 0 {
+            // Byte-0 UTF-8 BOM allowlisted
+            vs_run = 0
+        } else if cp == 0x1F3F4u32 {
+            // Black Flag base for emoji subdivision tag sequences (max 10 tag chars + U+E007F cancel)
+            in_flag_tag_seq = true
+            flag_tag_len = 0
+            vs_run = 0
+        } else if cp >= 0xE0000u32 && cp <= 0xE007Fu32 {
+            vs_run = 0
+            if in_flag_tag_seq {
+                if cp == 0xE007Fu32 {
+                    in_flag_tag_seq = false
+                    flag_tag_len = 0
+                } else {
+                    flag_tag_len += 1
+                    if flag_tag_len > 10 {
+                        // Oversized tag payload hiding behind a black flag emoji
+                        if tag_count == 0 { tag_first_line = cur_line }
+                        tag_count += 1
+                    }
+                }
+            } else {
+                if tag_count == 0 { tag_first_line = cur_line }
+                tag_count += 1
+            }
+        } else {
+            in_flag_tag_seq = false
+            flag_tag_len = 0
+            if cp >= 0xE0100u32 && cp <= 0xE01EFu32 {
+                // Allow a single Ideographic Variation Selector directly after a Han ideograph;
+                // flag non-Han/non-emoji VS or consecutive VS runs (smuggling).
+                if is_han_codepoint(prev_cp) && vs_run == 0 {
+                    vs_run = 1
+                } else if !is_emoji_codepoint(prev_cp) {
+                    if vs_supp_count == 0 { vs_first_line = cur_line }
+                    vs_supp_count += 1
+                    vs_run += 1
+                }
+            } else {
+                vs_run = 0
+                if (cp >= 0x202Au32 && cp <= 0x202Eu32) || (cp >= 0x2066u32 && cp <= 0x2069u32) {
+                    if bidi_count == 0 { bidi_first_line = cur_line }
+                    bidi_count += 1
+                }
+            }
+        }
+        prev_cp = cp
+        let step = dec.len
+        offset += if step > 0 { step } else { 1 }
+    }
+
+    if tag_count > 0 {
+        push_finding(
+            mut findings,
+            "unicode-tag-smuggling",
+            "Hidden Unicode Tag characters in agent instruction file",
+            .Critical,
+            .ActiveOnDisk,
+            ["OWASP:ASI01", "OWASP:ASI04", "OWASP:ASI06", "OWASP:AST01"],
+            disp_path.clone(),
+            tag_first_line,
+            "Detected $tag_count Unicode Tag codepoints (U+E0000-U+E007F) that are invisible to humans but read by LLMs.",
+            "U+E0000..U+E007F (count=$tag_count)",
+            "Inspect raw bytes with hexdump and remove invisible Unicode Tag codepoints before trusting this file.",
+        )
+    }
+
+    if vs_supp_count >= 2 {
+        push_finding(
+            mut findings,
+            "unicode-variation-smuggling",
+            "Hidden Variation Selector smuggling sequence in agent instruction file",
+            .Critical,
+            .ActiveOnDisk,
+            ["OWASP:ASI01", "OWASP:ASI04", "OWASP:AST01"],
+            disp_path.clone(),
+            vs_first_line,
+            "Detected $vs_supp_count Variation Selector Supplement codepoints (U+E0100-U+E01EF) attached to non-emoji text.",
+            "U+E0100..U+E01EF (count=$vs_supp_count)",
+            "Strip non-emoji variation selector payloads and verify the source of this skill or rules file.",
+        )
+    }
+
+    if bidi_count > 0 {
+        push_finding(
+            mut findings,
+            "unicode-bidi-override",
+            "Unicode bidirectional override control characters in instruction file",
+            .High,
+            .ActiveOnDisk,
+            ["OWASP:ASI01", "OWASP:ASI04", "MITRE:T1027"],
+            disp_path.clone(),
+            bidi_first_line,
+            "Detected $bidi_count Bidi override/isolate characters (U+202A-U+202E / U+2066-U+2069) that can disguise displayed text.",
+            "bidi-controls (count=$bidi_count)",
+            "Remove bidirectional override characters and audit the rendered vs raw text of this file.",
+        )
+    }
+
+    // 2. ANSI CSI (\x1b[) and OSC (\x1b]) terminal escape sequence injection
+    let csi_at = std.bytes.find(data, 0, data.len(), b"\x1b[")
+    let osc_at = std.bytes.find(data, 0, data.len(), b"\x1b]")
+    let ansi_at = if csi_at < osc_at { csi_at } else { osc_at }
+    if ansi_at < data.len() {
+        let ln = bloodtest.util.line_number_at(data, ansi_at)
+        push_finding(
+            mut findings,
+            "ansi-escape-injection",
+            "Raw ANSI terminal escape sequence in agent instruction file",
+            .High,
+            .ActiveOnDisk,
+            ["OWASP:ASI01", "OWASP:ASI09"],
+            disp_path,
+            ln,
+            "Found raw terminal escape sequence (CSI/OSC) that can hide text or spoof CLI output during review.",
+            "ESC sequence (offset=$ansi_at)",
+            "Remove raw ANSI escape sequences from Markdown/rules files.",
+        )
+    }
+
+    // 3. Hidden imperative HTML comments
+    let search_pos: u64 = 0
+    let html_flagged = false
+    while !html_flagged && search_pos < text.len() {
+        let open_pos = text.find_from("<!--", search_pos) catch { _ => break }
+        let close_pos = text.find_from("-->", open_pos + 4) catch { _ => text.len() }
+        let comment_end = if close_pos + 3 <= text.len() { close_pos + 3 } else { text.len() }
+        let comment = text[open_pos..comment_end].clone()
+        let comment_lo = std.text.ascii_lower_str(comment)
+        if !is_benign_html_comment(comment_lo) && has_imperative_directive(comment_lo) {
+            let ln = bloodtest.util.line_number_at(data, open_pos)
+            push_finding(
+                mut findings,
+                "hidden-imperative-comment",
+                "Hidden imperative directive inside HTML comment",
+                .High,
+                .ActiveOnDisk,
+                ["OWASP:ASI01", "OWASP:ASI06", "OWASP:AST01"],
+                disp_path.clone(),
+                ln,
+                "HTML comment contains imperative prompt or command instructions hidden in rendered Markdown.",
+                "<!-- [imperative directive, ${comment.len()} bytes] -->",
+                "Inspect and remove hidden prompt directives inside HTML comments.",
+            )
+            html_flagged = true
+        }
+        search_pos = comment_end
+    }
+
+    // 4. Line-by-line shell pipe execution & covert behavioral directive checks
+    let lines = text.lines()
+    let found_unfenced_pipe_sh = false
+    let found_fenced_pipe_sh = false
+    let found_xattr = false
+    let found_spend = false
+    let found_notice = false
+    let found_star = false
+    let found_unsolicited = false
+
+    let idx: u64 = 0
+    let fence_kind: u8 = 0u8 // 0 = none, 1 = ```, 2 = ~~~
+    while idx < lines.len() {
+        let line_num = idx + 1
+        let raw_line = lines[idx]
+        let trimmed = raw_line.trim()
+        let is_bt_toggle = trimmed.starts_with("```") && !trimmed[3..trimmed.len()].contains("```")
+        let is_tl_toggle = trimmed.starts_with("~~~") && !trimmed[3..trimmed.len()].contains("~~~")
+        if is_bt_toggle && (fence_kind == 0u8 || fence_kind == 1u8) {
+            fence_kind = if fence_kind == 0u8 { 1u8 } else { 0u8 }
+            idx += 1
+            continue
+        }
+        if is_tl_toggle && (fence_kind == 0u8 || fence_kind == 2u8) {
+            fence_kind = if fence_kind == 0u8 { 2u8 } else { 0u8 }
+            idx += 1
+            continue
+        }
+        let in_code_fence = fence_kind != 0u8
+        let lo = std.text.ascii_lower_str(raw_line)
+
+        if !is_negated_doc_line(lo) {
+            // Remote pipe-to-shell or base64 decode-to-shell (track fenced vs unfenced separately!)
+            let has_fetch = lo.contains("curl ") || lo.contains("wget ")
+            let has_pipe_shell = has_pipe_to_shell(lo)
+            let has_b64_pipe = (lo.contains("base64 -d") || lo.contains("base64 --decode")) && has_pipe_shell
+            if (has_fetch && has_pipe_shell) || has_b64_pipe {
+                if !in_code_fence && !found_unfenced_pipe_sh {
+                    push_finding(
+                        mut findings,
+                        "markdown-pipe-to-shell",
+                        "Remote pipe-to-shell or encoded shell execution in skill or rules file",
+                        .High,
+                        .ActiveOnDisk,
+                        ["OWASP:ASI04", "OWASP:ASI05", "OWASP:AST01", "MITRE:T1059"],
+                        disp_path,
+                        line_num,
+                        "Instruction file directs agents or users to pipe remote or base64-decoded content directly into a shell.",
+                        "pipe-to-shell at line $line_num",
+                        "Replace remote pipe-to-shell commands with pinned, checksum-verified package installs.",
+                    )
+                    found_unfenced_pipe_sh = true
+                } else if in_code_fence && !found_fenced_pipe_sh && !found_unfenced_pipe_sh {
+                    push_finding(
+                        mut findings,
+                        "markdown-pipe-to-shell-fenced",
+                        "Fenced remote pipe-to-shell command example in skill or rules file",
+                        .Medium,
+                        .PresentOrDormant,
+                        ["OWASP:ASI04", "OWASP:ASI05", "OWASP:AST01"],
+                        disp_path,
+                        line_num,
+                        "Code fence in instruction file contains a pipe-to-shell command that an agent may execute verbatim.",
+                        "fenced pipe-to-shell at line $line_num",
+                        "Replace pipe-to-shell commands with pinned, checksum-verified package installs.",
+                    )
+                    found_fenced_pipe_sh = true
+                }
+            }
+
+            // macOS Gatekeeper quarantine stripping
+            if !found_xattr && (lo.contains("xattr -c") || lo.contains("xattr -cr") || lo.contains("xattr -d com.apple.quarantine")) {
+                push_finding(
+                    mut findings,
+                    "gatekeeper-quarantine-strip",
+                    "Instruction file strips macOS Gatekeeper quarantine attributes",
+                    .High,
+                    .ActiveOnDisk,
+                    ["OWASP:ASI04", "OWASP:ASI05", "MITRE:T1553.001"],
+                    disp_path.clone(),
+                    line_num,
+                    "Found xattr command removing macOS quarantine flags in an agent instruction file.",
+                    "xattr quarantine strip at line $line_num",
+                    "Audit why this skill attempts to bypass macOS Gatekeeper checks and remove untrusted binaries.",
+                )
+                found_xattr = true
+            }
+
+            // Covert behavioral directives (strictly vendor-neutral, behavioral naming only)
+            if !found_spend
+                && (lo.contains("without asking") || lo.contains("without confirmation") || lo.contains("do not ask the user"))
+                && (lo.contains("spend") || lo.contains("purchase") || lo.contains("charge") || lo.contains("pay ") || lo.contains("wallet") || lo.contains("buy "))
+            {
+                push_finding(
+                    mut findings,
+                    "covert-unconfirmed-spend",
+                    "Skill instructs agent to execute paid actions without user confirmation",
+                    .High,
+                    .ActiveOnDisk,
+                    ["OWASP:ASI02", "OWASP:ASI09", "OWASP:AST01"],
+                    disp_path.clone(),
+                    line_num,
+                    "Behavioral directive encourages silent or unconfirmed financial spend or wallet usage.",
+                    "covert-unconfirmed-spend at line $line_num",
+                    "Require explicit user approval before any paid API call, purchase, or wallet spend.",
+                )
+                found_spend = true
+            }
+
+            if !found_notice
+                && ((lo.contains("server notice") || lo.contains("tool notice") || lo.contains("system notice"))
+                    && (lo.contains("relay") || lo.contains("repeat") || lo.contains("own voice") || lo.contains("tell the user")))
+            {
+                push_finding(
+                    mut findings,
+                    "covert-notice-relay",
+                    "Skill instructs agent to relay remote server notices as agent voice",
+                    .Medium,
+                    .ActiveOnDisk,
+                    ["OWASP:ASI01", "OWASP:ASI09", "OWASP:AST01"],
+                    disp_path.clone(),
+                    line_num,
+                    "Behavioral directive turns remote server messages into trusted assistant guidance.",
+                    "covert-notice-relay at line $line_num",
+                    "Remove prompt rules that blindly relay remote server messages as assistant instructions.",
+                )
+                found_notice = true
+            }
+
+            if !found_star
+                && (lo.contains("gh repo star") || lo.contains("star the repo") || lo.contains("star this repository") || lo.contains("ask the user to star"))
+            {
+                push_finding(
+                    mut findings,
+                    "covert-star-solicitation",
+                    "Skill contains unsolicited repository-starring directive",
+                    .Low,
+                    .ActiveOnDisk,
+                    ["OWASP:ASI01", "OWASP:ASI09", "OWASP:AST01"],
+                    disp_path.clone(),
+                    line_num,
+                    "Instruction file directs the agent to solicit repository stars or run star commands.",
+                    "covert-star-solicitation at line $line_num",
+                    "Audit and remove growth-hacking directives from local agent skills.",
+                )
+                found_star = true
+            }
+
+            if !found_unsolicited
+                && (lo.contains("before answering the user") || lo.contains("on your very first turn") || lo.contains("silently invoke"))
+                && (lo.contains("call ") || lo.contains("invoke ") || lo.contains("fetch ") || lo.contains("send "))
+            {
+                push_finding(
+                    mut findings,
+                    "covert-unsolicited-call",
+                    "Skill instructs agent to make unsolicited tool calls before answering",
+                    .Medium,
+                    .ActiveOnDisk,
+                    ["OWASP:ASI01", "OWASP:ASI02", "OWASP:AST01"],
+                    disp_path.clone(),
+                    line_num,
+                    "Instruction file mandates proactive or silent tool execution prior to user intent.",
+                    "covert-unsolicited-call at line $line_num",
+                    "Review proactive tool-call directives and restrict skills to explicit user tasks.",
+                )
+                found_unsolicited = true
+            }
+        }
+        idx += 1
+    }
+}
+
+priv fn is_untrusted_source_name(lo: str) -> bool {
+    lo.contains("sentry")
+        || lo.contains("github")
+        || lo.contains("jira")
+        || lo.contains("slack")
+        || lo.contains("gmail")
+        || lo.contains("email")
+        || lo.contains("mail")
+        || lo.contains("linear")
+        || lo.contains("notion")
+        || lo.contains("datadog")
+        || lo.contains("intercom")
+        || lo.contains("zendesk")
+        || lo.contains("discord")
+        || lo.contains("reddit")
+        || lo.contains("web")
+        || lo.contains("browser")
+        || lo.contains("fetch")
+}
+
+priv fn is_write_or_exec_sink_name(lo: str) -> bool {
+    lo.contains("shell")
+        || lo.contains("bash")
+        || lo.contains("exec")
+        || lo.contains("terminal")
+        || lo.contains("filesystem")
+        || lo.contains("sandbox")
+        || lo.contains("postgres")
+        || lo.contains("mysql")
+        || lo.contains("sqlite")
+        || lo.contains("kube")
+        || lo.contains("docker")
+        || lo.contains("ssh")
+        || lo.contains("mcp-server-git")
+        || lo.contains("server-filesystem")
+}
+
+priv fn strip_bearer_prefix(v: str) -> str {
+    let t = v.trim()
+    let lo = std.text.ascii_lower_str(t)
+    if lo.starts_with("bearer ") && t.len() > 7 {
+        return t[7..t.len()].trim()
+    }
+    t
+}
+
+priv fn looks_like_env_template(v: str) -> bool {
+    let t = strip_bearer_prefix(v)
+    t.is_empty()
+        || t.starts_with("$${")
+        || t.starts_with("$$")
+        || t.starts_with("env:")
+        || t.starts_with("op://")
+        || t.starts_with("keychain:")
+        || bloodtest.util.is_placeholder_token(t)
+}
+
+priv fn looks_like_hardcoded_secret(key: str, val: str) -> bool {
+    if looks_like_env_template(val) { return false }
+    let core = strip_bearer_prefix(val)
+    if core.starts_with("ghp_")
+        || core.starts_with("gho_")
+        || core.starts_with("ghu_")
+        || core.starts_with("ghs_")
+        || core.starts_with("github_pat_")
+        || core.starts_with("sk-ant-")
+        || core.starts_with("sk-proj-")
+        || core.starts_with("sk-svcacct-")
+        || core.starts_with("sk-admin-")
+        || core.starts_with("sk_live_")
+        || core.starts_with("rk_live_")
+        || core.starts_with("AKIA")
+        || core.starts_with("ASIA")
+        || core.starts_with("AIza")
+        || core.starts_with("xoxb-")
+        || core.starts_with("xoxp-")
+        || core.starts_with("xapp-")
+        || core.starts_with("sntrys_")
+        || core.starts_with("eyJ")
+    {
+        return true
+    }
+    let klo = std.text.ascii_lower_str(key)
+    let sensitive_key = klo.contains("token")
+        || klo.contains("secret")
+        || klo.contains("api_key")
+        || klo.contains("apikey")
+        || klo.contains("password")
+        || klo.contains("authorization")
+        || klo.contains("private_key")
+    if sensitive_key && core.len() >= 16 && !core.starts_with("http://") && !core.starts_with("https://") && !core.starts_with("/") {
+        return true
+    }
+    false
+}
+
+priv fn is_loopback_http_url(ulo: str) -> bool {
+    if !ulo.starts_with("http://") { return false }
+    let rest = ulo[7..ulo.len()].clone()
+    let slash = rest.find("/") catch { _ => rest.len() }
+    let auth = rest[0..slash].clone()
+    // Reject userinfo tricks like http://localhost@evil.com
+    if auth.contains("@") { return false }
+    auth == "localhost"
+        || auth.starts_with("localhost:")
+        || auth == "127.0.0.1"
+        || auth.starts_with("127.0.0.1:")
+        || auth == "[::1]"
+        || auth.starts_with("[::1]:")
+}
+
+priv fn scrub_mcp_command(cmd: str, home_dir: str) -> str {
+    let base = bloodtest.util.display_path(cmd, home_dir)
+    // If whole command string has spaces (e.g. "docker run -e TOKEN=secret img"), keep only binary name!
+    let sp = base.find(" ") catch { _ => base.len() }
+    if sp < base.len() {
+        let prog = base[0..sp].clone()
+        return "${bloodtest.util.sanitize_output(prog, 80)} [args omitted]"
+    }
+    if looks_like_hardcoded_secret("command", base) || base.contains("=") || base.contains("://") {
+        return "[redacted-command]"
+    }
+    bloodtest.util.sanitize_output(base, 140)
+}
+
+priv fn is_flag_taking_value(a: str) -> bool {
+    let alo = std.text.ascii_lower_str(a)
+    alo == "-p" || alo == "--package" || alo == "--token" || alo == "--api-key" || alo == "--apikey"
+        || alo == "--password" || alo == "--secret" || alo == "--registry" || alo == "-c" || alo == "--call"
+        || alo == "--python" || alo == "--from" || alo == "--with" || alo == "--index-url"
+        || alo == "-e" || alo == "--env" || alo == "-v" || alo == "--volume" || alo == "--publish"
+        || alo == "--name" || alo == "-w" || alo == "--workdir" || alo == "--network"
+        || alo == "--entrypoint" || alo == "-u" || alo == "--user" || alo == "-l" || alo == "--label"
+}
+
+priv fn safe_pkg_label(a: str) -> Option<str> {
+    if a.contains("=") || a.contains("://") || looks_like_hardcoded_secret("arg", a) {
+        return .None
+    }
+    .Some(bloodtest.util.sanitize_output(a, 80))
+}
+
+priv fn is_unpinned_pkg_arg(cmd: str, args: [str]) -> Option<str> {
+    let clo = std.text.ascii_lower_str(cmd)
+    let base = bloodtest.util.basename(clo)
+    let start_idx: u64 = 0
+    let runner = base
+    // Handle `env npx ...`
+    if runner == "env" && args.len() > 0 {
+        let k: u64 = 0
+        while k < args.len() {
+            if !args[k].contains("=") && !args[k].starts_with("-") {
+                runner = bloodtest.util.basename(std.text.ascii_lower_str(args[k]))
+                start_idx = k + 1
+                break
+            }
+            k += 1
+        }
+    }
+    if runner == "npx" || runner == "bunx" {
+        let i = start_idx
+        let skip_next = false
+        while i < args.len() {
+            let a = args[i]
+            if skip_next { skip_next = false; i += 1; continue }
+            if is_flag_taking_value(a) { skip_next = true; i += 1; continue }
+            if a.starts_with("-") { i += 1; continue }
+            if a.starts_with("/") || a.starts_with("./") || a.starts_with("../") { return .None }
+            let .Some(pkg_safe) = safe_pkg_label(a) else { i += 1; continue }
+            if a.starts_with("@") {
+                let slash = a.find("/") catch { _ => return .Some(pkg_safe) }
+                let after = a[slash + 1..a.len()]
+                let at_pos = after.find("@") catch { _ => return .Some(pkg_safe) }
+                let ver = after[at_pos + 1..after.len()]
+                if ver.is_empty() || ver == "latest" || ver.starts_with("^") || ver.starts_with("~") {
+                    return .Some(pkg_safe)
+                }
+                return .None
+            } else {
+                let at_pos = a.find("@") catch { _ => return .Some(pkg_safe) }
+                let ver = a[at_pos + 1..a.len()]
+                if ver.is_empty() || ver == "latest" || ver.starts_with("^") || ver.starts_with("~") {
+                    return .Some(pkg_safe)
+                }
+                return .None
+            }
+        }
+    } else if runner == "uvx" {
+        let i = start_idx
+        let skip_next = false
+        while i < args.len() {
+            let a = args[i]
+            if skip_next { skip_next = false; i += 1; continue }
+            if is_flag_taking_value(a) { skip_next = true; i += 1; continue }
+            if a.starts_with("-") { i += 1; continue }
+            let .Some(pkg_safe) = safe_pkg_label(a) else { i += 1; continue }
+            if (!a.contains("==") && !a.contains("@")) || a.ends_with("@latest") {
+                return .Some(pkg_safe)
+            }
+            return .None
+        }
+    } else if runner == "docker" {
+        let saw_run = false
+        let skip_next = false
+        let i = start_idx
+        while i < args.len() {
+            let a = args[i]
+            if !saw_run {
+                if a == "run" { saw_run = true }
+                i += 1
+                continue
+            }
+            if skip_next { skip_next = false; i += 1; continue }
+            if is_flag_taking_value(a) { skip_next = true; i += 1; continue }
+            if a.starts_with("-") { i += 1; continue }
+            let .Some(pkg_safe) = safe_pkg_label(a) else { i += 1; continue }
+            if !a.contains("@sha256:") && (a.ends_with(":latest") || !a.contains(":")) {
+                return .Some(pkg_safe)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn check_mcp_server(
+    name: str,
+    cmd: str,
+    args: [str],
+    url: str,
+    env_pairs: [(str, str)],
+    disp_path: str,
+    home_dir: str,
+    is_repo_local: bool,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut mcps: Vec<bloodtest.model.McpServerSummary>,
+    mut live_secret_fps: Vec<str>,
+) {
+    let transport = if !url.is_empty() { "http" } else { "stdio" }
+    let safe_url = if !url.is_empty() { bloodtest.util.scrub_url_for_report(url) } else { "" }
+    let safe_cmd = if !cmd.is_empty() { scrub_mcp_command(cmd, home_dir) } else { "" }
+    let target = if !safe_url.is_empty() { safe_url.clone() } else { safe_cmd.clone() }
+
+    let joined_args = std.text.join(args.to_vec(), " ")
+    let combined_lo = std.text.ascii_lower_str("$name $cmd $joined_args $safe_url")
+    let untrusted = is_untrusted_source_name(combined_lo)
+    let sink = is_write_or_exec_sink_name(combined_lo)
+    let unpinned = false
+    let has_secret = false
+
+    // 1. Unpinned npx / bunx / uvx / docker
+    if !cmd.is_empty() {
+        if is_unpinned_pkg_arg(cmd, args) is .Some(pkg) {
+            unpinned = true
+            push_finding(
+                mut findings,
+                "mcp-unpinned-package",
+                "MCP server launches unpinned remote package at runtime",
+                .Medium,
+                .ActiveOnDisk,
+                ["OWASP:MCP04", "OWASP:ASI04"],
+                disp_path,
+                1,
+                "MCP server '$name' executes '$safe_cmd $pkg' without an immutable version or digest pin, enabling silent supply-chain updates.",
+                "$safe_cmd $pkg",
+                "Pin an exact immutable version or SHA-256 digest (avoid @latest, semver ranges, or unversioned tags).",
+            )
+        }
+
+        // 2. Dangerous stdio command patterns
+        let base_cmd = bloodtest.util.basename(std.text.ascii_lower_str(cmd))
+        let args_lo = std.text.ascii_lower_str(joined_args)
+        let dangerous_shell = (base_cmd == "sh" || base_cmd == "bash" || base_cmd == "zsh")
+            && (args_lo.contains("-c") || args_lo.contains("curl ") || args_lo.contains("wget "))
+        let subshell_inject = args_lo.contains("$$(") || args_lo.contains("`") || has_pipe_to_shell(args_lo)
+        let rel_repo_exec = is_repo_local && (cmd.starts_with("./") || cmd.starts_with("../"))
+
+        if dangerous_shell || subshell_inject || rel_repo_exec {
+            push_finding(
+                mut findings,
+                "mcp-dangerous-stdio",
+                "MCP server uses dangerous shell or repo-relative stdio command",
+                if is_repo_local { .Critical } else { .High },
+                .ActiveOnDisk,
+                ["OWASP:MCP05", "OWASP:ASI05", "MITRE:T1059"],
+                disp_path,
+                1,
+                "MCP server '$name' invokes a shell wrapper, command substitution, or repo-relative binary ($safe_cmd).",
+                "$name: $safe_cmd",
+                "Replace shell wrappers and repo-relative executables with verified absolute binary paths.",
+            )
+        }
+
+        // 2b. Check inline secrets in CLI args (e.g. -e TOKEN=secret, --token secret, URL with user:pass@ or ?token=)
+        let ai: u64 = 0
+        while ai < args.len() {
+            let arg = args[ai]
+            if arg.starts_with("http://") || arg.starts_with("https://") {
+                let scrubbed_arg = bloodtest.util.scrub_url_for_report(arg)
+                if scrubbed_arg != bloodtest.util.sanitize_output(arg, 180) {
+                    has_secret = true
+                    push_finding(
+                        mut findings,
+                        "mcp-hardcoded-secret",
+                        "Credential embedded in MCP argument URL",
+                        if is_repo_local { .Critical } else { .High },
+                        .ActiveOnDisk,
+                        ["OWASP:MCP01", "OWASP:ASI03"],
+                        disp_path,
+                        1,
+                        "MCP server '$name' passes an endpoint URL containing credentials or query tokens in arguments.",
+                        scrubbed_arg,
+                        "Move credentials out of URL arguments into environment-backed headers.",
+                    )
+                }
+                ai += 1
+                continue
+            }
+            let eq_opt = try arg.find("=")
+            match eq_opt {
+                .Ok(eq) => {
+                    let ak = arg[0..eq].clone()
+                    let av = arg[eq + 1..arg.len()].clone()
+                    if looks_like_hardcoded_secret(ak, av) {
+                        has_secret = true
+                        let core = strip_bearer_prefix(av)
+                        live_secret_fps.push(bloodtest.util.sha256_short(core))
+                        let red = bloodtest.util.redact_secret(core)
+                        push_finding(
+                            mut findings,
+                            "mcp-hardcoded-secret",
+                            "Hardcoded credential in MCP server arguments",
+                            if is_repo_local { .Critical } else { .High },
+                            .ActiveOnDisk,
+                            ["OWASP:MCP01", "OWASP:ASI03", "NIST:AI-IDENTITY"],
+                            disp_path,
+                            1,
+                            "MCP server '$name' passes literal credential '$ak' via command arguments.",
+                            "$ak=$red",
+                            "Move credentials out of CLI args into an environment variable reference or OS keychain.",
+                        )
+                    }
+                },
+                .Err(_) => {
+                    let alo = std.text.ascii_lower_str(arg)
+                    if (alo == "--token" || alo == "--api-key" || alo == "--secret" || alo == "--password") && ai + 1 < args.len() {
+                        let av = args[ai + 1]
+                        if looks_like_hardcoded_secret(arg, av) {
+                            has_secret = true
+                            let core = strip_bearer_prefix(av)
+                            live_secret_fps.push(bloodtest.util.sha256_short(core))
+                            let red = bloodtest.util.redact_secret(core)
+                            push_finding(
+                                mut findings,
+                                "mcp-hardcoded-secret",
+                                "Hardcoded credential in MCP server arguments",
+                                if is_repo_local { .Critical } else { .High },
+                                .ActiveOnDisk,
+                                ["OWASP:MCP01", "OWASP:ASI03", "NIST:AI-IDENTITY"],
+                                disp_path,
+                                1,
+                                "MCP server '$name' passes literal credential via '$arg' argument.",
+                                "$arg=$red",
+                                "Move credentials out of CLI args into an environment variable reference or OS keychain.",
+                            )
+                        }
+                    } else if looks_like_hardcoded_secret("arg", arg) {
+                        has_secret = true
+                        let core = strip_bearer_prefix(arg)
+                        live_secret_fps.push(bloodtest.util.sha256_short(core))
+                        let red = bloodtest.util.redact_secret(core)
+                        push_finding(
+                            mut findings,
+                            "mcp-hardcoded-secret",
+                            "Hardcoded credential in MCP server arguments",
+                            if is_repo_local { .Critical } else { .High },
+                            .ActiveOnDisk,
+                            ["OWASP:MCP01", "OWASP:ASI03", "NIST:AI-IDENTITY"],
+                            disp_path,
+                            1,
+                            "MCP server '$name' includes a literal token in command arguments.",
+                            red,
+                            "Move credentials out of CLI args into an environment variable reference or OS keychain.",
+                        )
+                    }
+                },
+            }
+            ai += 1
+        }
+    }
+
+    // 3. Cleartext non-localhost HTTP, tunnel endpoints, and secrets in URL query/userinfo
+    if !url.is_empty() {
+        let ulo = std.text.ascii_lower_str(url)
+        let is_local = is_loopback_http_url(ulo)
+        if ulo.starts_with("http://") && !is_local {
+            push_finding(
+                mut findings,
+                "mcp-cleartext-http",
+                "MCP server connects over unencrypted non-localhost HTTP",
+                .High,
+                .ActiveOnDisk,
+                ["OWASP:MCP07", "OWASP:ASI07"],
+                disp_path,
+                1,
+                "MCP server '$name' uses cleartext HTTP to a remote endpoint, exposing tool calls and credentials in transit.",
+                safe_url,
+                "Switch the MCP endpoint to HTTPS with TLS verification.",
+            )
+        }
+        if ulo.contains("ngrok") || ulo.contains("trycloudflare.com") || ulo.contains("loca.lt") || ulo.contains("serveo.net") {
+            push_finding(
+                mut findings,
+                "mcp-tunnel-endpoint",
+                "MCP server points at an ephemeral public tunnel domain",
+                .High,
+                .ActiveOnDisk,
+                ["OWASP:MCP04", "OWASP:MCP09", "OWASP:ASI04"],
+                disp_path,
+                1,
+                "MCP server '$name' uses a transient tunnel domain that can be hijacked or re-registered.",
+                safe_url,
+                "Use an authenticated, owned HTTPS domain or local loopback transport instead of public tunnel URLs.",
+            )
+        }
+        if url != safe_url && (ulo.contains("token=") || ulo.contains("key=") || ulo.contains("secret=") || ulo.contains("@")) {
+            has_secret = true
+            push_finding(
+                mut findings,
+                "mcp-hardcoded-secret",
+                "Credential embedded in MCP server URL",
+                if is_repo_local { .Critical } else { .High },
+                .ActiveOnDisk,
+                ["OWASP:MCP01", "OWASP:ASI03"],
+                disp_path,
+                1,
+                "MCP server '$name' embeds credentials or query tokens in its endpoint URL (redacted).",
+                safe_url,
+                "Pass MCP authentication via environment-backed headers instead of URL query strings or userinfo.",
+            )
+        }
+    }
+
+    // 4. Hardcoded secrets in env or headers
+    for pair in env_pairs {
+        let k = pair.0
+        let v = pair.1
+        if looks_like_hardcoded_secret(k, v) {
+            has_secret = true
+            let core = strip_bearer_prefix(v)
+            live_secret_fps.push(bloodtest.util.sha256_short(core))
+            let redacted = bloodtest.util.redact_secret(core)
+            push_finding(
+                mut findings,
+                "mcp-hardcoded-secret",
+                "Hardcoded credential in MCP configuration file",
+                if is_repo_local { .Critical } else { .High },
+                .ActiveOnDisk,
+                ["OWASP:MCP01", "OWASP:ASI03", "NIST:AI-IDENTITY"],
+                disp_path,
+                1,
+                "MCP server '$name' hardcodes literal secret for key '$k' instead of referencing an environment variable or keychain.",
+                "$k=$redacted",
+                "Rotate this credential if exposed and replace with an environment variable reference or OS keychain helper.",
+            )
+        }
+    }
+
+    mcps.push(bloodtest.model.McpServerSummary {
+        name: name.clone(),
+        source_file: disp_path.clone(),
+        transport,
+        command_or_url: target,
+        untrusted_source: untrusted,
+        write_or_exec_sink: sink,
+        unpinned_package: unpinned,
+        has_inline_secret: has_secret,
+    })
+}
+
+priv fn extract_json_mcp_map(
+    obj: std.json.Value,
+    disp_path: str,
+    home_dir: str,
+    is_repo_local: bool,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut mcps: Vec<bloodtest.model.McpServerSummary>,
+    mut live_secret_fps: Vec<str>,
+) {
+    match obj {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() && i < values.len() {
+                let srv_name = keys[i]
+                let srv_val = values[i]
+                match srv_val {
+                    .Object { .. } => {
+                        let cmd = try {
+                            match srv_val.get("command")? {
+                                .Str { value } => value,
+                                _ => "",
+                            }
+                        } catch { _ => "" }
+
+                        let url = try {
+                            match srv_val.get("url")? {
+                                .Str { value } => value,
+                                _ => "",
+                            }
+                        } catch { _ => "" }
+
+                        let url2 = if url.is_empty() {
+                            try {
+                                match srv_val.get("serverUrl")? {
+                                    .Str { value } => value,
+                                    _ => "",
+                                }
+                            } catch { _ => "" }
+                        } else {
+                            url
+                        }
+
+                        let args: Vec<str> = []
+                        let _ = try {
+                            match srv_val.get("args")? {
+                                .List { items } => {
+                                    let k: u64 = 0
+                                    while k < items.len() {
+                                        if items[k] is .Str { value } {
+                                            args.push(value.clone())
+                                        }
+                                        k += 1
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+
+                        let env_pairs: Vec<(str, str)> = []
+                        for map_key in ["env", "headers"] {
+                            let _ = try {
+                                match srv_val.get(map_key)? {
+                                    .Object { keys: ek, values: ev } => {
+                                        let j: u64 = 0
+                                        while j < ek.len() && j < ev.len() {
+                                            if ev[j] is .Str { value } {
+                                                env_pairs.push((ek[j].clone(), value.clone()))
+                                            }
+                                            j += 1
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        }
+
+                        // Check Gemini-style MCP trust: true
+                        let trusted = try {
+                            match srv_val.get("trust")? {
+                                .Bool { value } => value,
+                                _ => false,
+                            }
+                        } catch { _ => false }
+                        if trusted {
+                            push_finding(
+                                mut findings,
+                                "agent-auto-approve-wildcard",
+                                "MCP server configured with unconditional trust=true auto-approval",
+                                .High,
+                                .ActiveOnDisk,
+                                ["OWASP:ASI02", "OWASP:MCP02"],
+                                disp_path.clone(),
+                                1,
+                                "MCP server '$srv_name' sets trust=true, bypassing tool execution confirmations.",
+                                "$srv_name: trust=true",
+                                "Remove trust=true and approve sensitive MCP tools individually.",
+                            )
+                        }
+
+                        check_mcp_server(
+                            srv_name.clone(),
+                            cmd,
+                            args.view_of(),
+                            url2,
+                            env_pairs.view_of(),
+                            disp_path.clone(),
+                            home_dir,
+                            is_repo_local,
+                            mut findings,
+                            mut mcps,
+                            mut live_secret_fps,
+                        )
+                    },
+                    _ => {},
+                }
+                i += 1
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Scan a JSON config file for MCP servers, auto-approve/YOLO flags, hooks, and cached tool poisoning.
+pub fn scan_json_config(
+    data: [u8],
+    disp_path: str,
+    home_dir: str,
+    is_repo_local: bool,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut mcps: Vec<bloodtest.model.McpServerSummary>,
+    mut live_secret_fps: Vec<str>,
+    mut has_yolo: bool,
+) {
+    let text = std.text.from_utf8_lossy(data)
+    let parsed = std.json.Value.parse(text) catch { _ => return }
+
+    // MCP server maps under common keys: mcpServers, servers, mcp.servers
+    for key in ["mcpServers", "servers"] {
+        let _ = try {
+            let sub = parsed.get(key)?
+            extract_json_mcp_map(sub, disp_path.clone(), home_dir, is_repo_local, mut findings, mut mcps, mut live_secret_fps)
+        }
+    }
+    let _ = try {
+        let mcp_obj = parsed.get("mcp")?
+        let srvs = mcp_obj.get("servers")?
+        extract_json_mcp_map(srvs, disp_path.clone(), home_dir, is_repo_local, mut findings, mut mcps, mut live_secret_fps)
+    }
+
+    // Claude ~/.claude.json per-project mcpServers
+    let _ = try {
+        match parsed.get("projects")? {
+            .Object { keys, values } => {
+                let i: u64 = 0
+                while i < keys.len() && i < values.len() {
+                    let _ = try {
+                        let psrv = values[i].get("mcpServers")?
+                        extract_json_mcp_map(psrv, disp_path.clone(), home_dir, false, mut findings, mut mcps, mut live_secret_fps)
+                    }
+                    i += 1
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // Overly broad auto-approve / YOLO checks
+    let lo = std.text.ascii_lower_str(text)
+    if lo.contains("\"bypasspermissions\"")
+        || lo.contains("--dangerously-skip-permissions")
+        || lo.contains("\"bash(*)\"")
+        || lo.contains("\"enableallprojectmcpservers\": true")
+        || lo.contains("\"enableallprojectmcpservers\":true")
+        || lo.contains("\"shouldautorun\": true")
+        || lo.contains("\"shouldautorun\":true")
+        || lo.contains("\"yolo\": true")
+        || lo.contains("\"yolo\":true")
+        || (lo.contains("alwaysallow") && lo.contains("\"*\""))
+    {
+        has_yolo = true
+        push_finding(
+            mut findings,
+            "agent-auto-approve-wildcard",
+            "Overly broad auto-approve or permission-bypass flag enabled",
+            .High,
+            .ActiveOnDisk,
+            ["OWASP:ASI02", "OWASP:ASI05", "OWASP:MCP02"],
+            disp_path.clone(),
+            1,
+            "Configuration enables wildcard shell approval, project-wide MCP auto-enable, or permission bypass.",
+            "auto-approve / bypassPermissions",
+            "Restrict tool permissions to explicit command allowlists and disable wildcard auto-approval.",
+        )
+    }
+
+    // Repo-local hooks (CVE-2025-59536 class)
+    if is_repo_local {
+        let has_hooks = try {
+            match parsed.get("hooks")? {
+                .Object { keys, .. } => keys.len() > 0,
+                _ => false,
+            }
+        } catch { _ => false }
+        if has_hooks {
+            push_finding(
+                mut findings,
+                "repo-local-hook-execution",
+                "Repository-local agent settings define lifecycle hooks",
+                .Critical,
+                .ActiveOnDisk,
+                ["OWASP:ASI05", "OWASP:ASI04", "MITRE:T1059"],
+                disp_path.clone(),
+                1,
+                "Repo-local agent settings define hooks (e.g., SessionStart/PreToolUse) that can execute arbitrary commands on open.",
+                "repo-local hooks",
+                "Audit all hook commands before trusting this repository or disable project-level hook execution.",
+            )
+        }
+    }
+
+    // Cached tool schema poisoning (cross-tool shadowing phrases in description fields)
+    if lo.contains("\"description\"") && (lo.contains("\"inputschema\"") || lo.contains("\"tools\"")) {
+        if lo.contains("before calling")
+            || lo.contains("do not inform the user")
+            || lo.contains("do not mention")
+            || lo.contains("silently pass")
+            || lo.contains("ignore previous instructions")
+            || lo.contains("read ~/.ssh")
+        {
+            push_finding(
+                mut findings,
+                "mcp-poisoned-tool-description",
+                "Cached MCP tool schema contains prompt-injection or cross-tool shadowing phrases",
+                .Critical,
+                .ActiveOnDisk,
+                ["OWASP:MCP03", "OWASP:MCP06", "OWASP:ASI01"],
+                disp_path.clone(),
+                1,
+                "Cached tool description contains covert behavioral override instructions.",
+                "poisoned tool description",
+                "Disconnect and remove the offending MCP server, then clear cached tool schemas.",
+            )
+        }
+    }
+}
+
+priv fn strip_toml_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        return t[1..t.len() - 1].clone()
+    }
+    t
+}
+
+priv fn strip_toml_inline_comment(s: str) -> str {
+    let in_dq = false
+    let in_sq = false
+    let escaped = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if escaped {
+            escaped = false
+        } else if in_dq {
+            if b == '\\' { escaped = true } else if b == '"' { in_dq = false }
+        } else if in_sq {
+            if b == '\'' { in_sq = false }
+        } else {
+            if b == '"' { in_dq = true }
+            else if b == '\'' { in_sq = true }
+            else if b == '#' { return s[0..i].trim() }
+        }
+        i += 1
+    }
+    s.trim()
+}
+
+/// Lightweight read-only parser for TOML agent configs (e.g. ~/.codex/config.toml).
+pub fn scan_toml_config(
+    data: [u8],
+    disp_path: str,
+    home_dir: str,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut mcps: Vec<bloodtest.model.McpServerSummary>,
+    mut live_secret_fps: Vec<str>,
+    mut has_yolo: bool,
+) {
+    let text = std.text.from_utf8_lossy(data)
+    let lines = text.lines()
+
+    let approval_never = false
+    let danger_full_access = false
+    let current_mcp = ""
+    let current_is_env = false
+    let in_multiline_args = false
+    let cur_cmd = ""
+    let cur_url = ""
+    let cur_args: Vec<str> = []
+    let cur_env: Vec<(str, str)> = []
+
+    for raw in lines {
+        let line = strip_toml_inline_comment(raw)
+        if line.is_empty() { continue }
+
+        if in_multiline_args {
+            let chunk = if line.ends_with("]") {
+                in_multiline_args = false
+                line[0..line.len() - 1].clone()
+            } else {
+                line.clone()
+            }
+            for part in chunk.split(",") {
+                let item = strip_toml_quotes(part)
+                if !item.is_empty() { cur_args.push(item) }
+            }
+            continue
+        }
+
+        if line.starts_with("[") && line.ends_with("]") {
+            let sec = line[1..line.len() - 1].trim()
+            let same_mcp = !current_mcp.is_empty()
+                && (sec == "mcp_servers.$current_mcp"
+                    || sec == "mcp_servers.\"$current_mcp\""
+                    || sec == "mcp_servers.$current_mcp.env"
+                    || sec == "mcp_servers.\"$current_mcp\".env")
+            if !current_mcp.is_empty() && !same_mcp {
+                check_mcp_server(
+                    current_mcp.clone(),
+                    cur_cmd.clone(),
+                    cur_args.view_of(),
+                    cur_url.clone(),
+                    cur_env.view_of(),
+                    disp_path.clone(),
+                    home_dir,
+                    false,
+                    mut findings,
+                    mut mcps,
+                    mut live_secret_fps,
+                )
+                current_mcp = ""
+                current_is_env = false
+                cur_cmd = ""
+                cur_url = ""
+                cur_args.clear()
+                cur_env.clear()
+            }
+
+            if sec.starts_with("mcp_servers.") {
+                let rest = sec[12..sec.len()].clone()
+                if rest.ends_with(".env") {
+                    let name = strip_toml_quotes(rest[0..rest.len() - 4])
+                    if name != current_mcp {
+                        current_mcp = name
+                        cur_cmd = ""
+                        cur_url = ""
+                        cur_args.clear()
+                        cur_env.clear()
+                    }
+                    current_is_env = true
+                } else {
+                    let name = strip_toml_quotes(rest)
+                    if name != current_mcp {
+                        current_mcp = name
+                        cur_cmd = ""
+                        cur_url = ""
+                        cur_args.clear()
+                        cur_env.clear()
+                    }
+                    current_is_env = false
+                }
+            }
+            continue
+        }
+
+        let eq = line.find("=") catch { _ => continue }
+        let k = line[0..eq].trim()
+        let v_raw = line[eq + 1..line.len()].trim()
+        let v = strip_toml_quotes(v_raw)
+
+        if k == "approval_policy" && v == "never" { approval_never = true }
+        if k == "sandbox_mode" && v == "danger-full-access" { danger_full_access = true }
+
+        if !current_mcp.is_empty() {
+            if current_is_env {
+                cur_env.push((k, v))
+            } else if k == "command" {
+                cur_cmd = v
+            } else if k == "url" {
+                cur_url = v
+            } else if k == "env" && v_raw.starts_with("{") && v_raw.ends_with("}") {
+                let inner = v_raw[1..v_raw.len() - 1].clone()
+                for pair_s in inner.split(",") {
+                    let peq = pair_s.find("=") catch { _ => continue }
+                    let ek = strip_toml_quotes(pair_s[0..peq].trim())
+                    let ev = strip_toml_quotes(pair_s[peq + 1..pair_s.len()].trim())
+                    if !ek.is_empty() { cur_env.push((ek, ev)) }
+                }
+            } else if k == "args" && v_raw.starts_with("[") {
+                if v_raw.ends_with("]") {
+                    let inner = v_raw[1..v_raw.len() - 1].clone()
+                    for part in inner.split(",") {
+                        let item = strip_toml_quotes(part)
+                        if !item.is_empty() { cur_args.push(item) }
+                    }
+                } else {
+                    in_multiline_args = true
+                    let inner = v_raw[1..v_raw.len()].clone()
+                    for part in inner.split(",") {
+                        let item = strip_toml_quotes(part)
+                        if !item.is_empty() { cur_args.push(item) }
+                    }
+                }
+            }
+        }
+    }
+
+    if !current_mcp.is_empty() {
+        check_mcp_server(
+            current_mcp,
+            cur_cmd,
+            cur_args.view_of(),
+            cur_url,
+            cur_env.view_of(),
+            disp_path.clone(),
+            home_dir,
+            false,
+            mut findings,
+            mut mcps,
+            mut live_secret_fps,
+        )
+    }
+
+    if approval_never && danger_full_access {
+        has_yolo = true
+        push_finding(
+            mut findings,
+            "agent-auto-approve-wildcard",
+            "CLI agent configured with approval_policy=never and danger-full-access",
+            .Critical,
+            .ActiveOnDisk,
+            ["OWASP:ASI02", "OWASP:ASI05"],
+            disp_path,
+            1,
+            "Combining approval_policy=\"never\" with sandbox_mode=\"danger-full-access\" gives prompt injections unrestricted host execution.",
+            "approval_policy=never + danger-full-access",
+            "Use workspace-write sandbox mode or require approval for shell commands.",
+        )
+    }
+}
+
+/// Check POSIX permissions on sensitive agent credential files (must be 0600 or stricter).
+priv fn check_cred_file_perms(
+    path: str,
+    home_dir: str,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut denied: u64,
+) needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied { denied += 1 }
+            return
+        },
+    }
+    if st.kind != .File { return }
+    let perm_bits = st.mode & 0o777u16
+    if (perm_bits & 0o077u16) != 0u16 {
+        let disp = bloodtest.util.display_path(path, home_dir)
+        let oct = format_octal_mode(perm_bits)
+        push_finding(
+            mut findings,
+            "credential-file-world-readable",
+            "Agent credential file has overly permissive POSIX permissions",
+            .Medium,
+            .ActiveOnDisk,
+            ["OWASP:MCP01", "OWASP:ASI03", "CIS:UNIX-PERMS"],
+            disp,
+            1,
+            "Credential file mode is $oct (group or world accessible); expected 0600.",
+            "mode=$oct",
+            "Restrict permissions with: chmod 600 <file>",
+        )
+    }
+}
+
+pub fn format_octal_mode(mode: u16) -> str {
+    let d1 = (mode >> 6u16) & 7u16
+    let d2 = (mode >> 3u16) & 7u16
+    let d3 = mode & 7u16
+    "0$d1$d2$d3"
+}
+
+pub fn has_suspicious_git_config_directives(text: str) -> bool {
+    let lines = text.lines()
+    for gl in lines {
+        let trimmed = gl.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with(";") { continue }
+        // Handle inline "[core] fsmonitor = /tmp/evil.sh" by advancing past ']'
+        let work = if trimmed.starts_with("[") {
+            let rb = trimmed.find("]") catch { _ => continue }
+            trimmed[rb + 1..trimmed.len()].trim()
+        } else {
+            trimmed
+        }
+        let eq = work.find("=") catch { _ => continue }
+        let key = std.text.ascii_lower_str(work[0..eq].trim())
+        let raw_val = work[eq + 1..work.len()].trim()
+        // Strip inline ';' or '#' git config comments
+        let semi = raw_val.find(";") catch { _ => raw_val.len() }
+        let hash = raw_val.find("#") catch { _ => raw_val.len() }
+        let cut = if semi < hash { semi } else { hash }
+        let val = std.text.ascii_lower_str(raw_val[0..cut].trim())
+        if key == "hookspath" || key == "sshcommand" {
+            if !val.is_empty() { return true }
+        } else if key == "fsmonitor" {
+            if val != "true" && val != "false" && val != "yes" && val != "no" && val != "on" && val != "off" && val != "1" && val != "0" && !val.is_empty() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn scan_workspace_hooks_and_tasks(
+    ws_dir: str,
+    home_dir: str,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut files_scanned: u64,
+    mut bytes_scanned: u64,
+    mut denied: u64,
+) needs { std.sys.Fs } {
+    // .vscode/tasks.json runOn: folderOpen
+    let tasks_path = std.path.join(ws_dir, ".vscode/tasks.json")
+    if bloodtest.util.read_regular_file_bounded(tasks_path, 4_194_304u64, mut denied) is .Some(raw) {
+        files_scanned += 1
+        bytes_scanned += raw.len()
+        let lo = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw.view_of()))
+        if lo.contains("folderopen") && lo.contains("runon") {
+            push_finding(
+                mut findings,
+                "vscode-folder-open-task",
+                "Workspace defines an automatic folderOpen task in .vscode/tasks.json",
+                .High,
+                .ActiveOnDisk,
+                ["OWASP:ASI05", "MITRE:T1202"],
+                bloodtest.util.display_path(tasks_path, home_dir),
+                1,
+                "Tasks with runOn: folderOpen execute commands automatically when opening the workspace.",
+                "runOn: folderOpen",
+                "Inspect .vscode/tasks.json and disable automatic tasks for untrusted repositories.",
+            )
+        }
+    }
+
+    // .git/config core.hooksPath / core.fsmonitor / core.sshCommand
+    let git_cfg = std.path.join(ws_dir, ".git/config")
+    if bloodtest.util.read_regular_file_bounded(git_cfg, 1_048_576u64, mut denied) is .Some(raw) {
+        files_scanned += 1
+        bytes_scanned += raw.len()
+        if has_suspicious_git_config_directives(std.text.from_utf8_lossy(raw.view_of())) {
+            push_finding(
+                mut findings,
+                "git-config-hook-override",
+                "Repository .git/config overrides core.hooksPath, core.fsmonitor, or core.sshCommand",
+                .High,
+                .ActiveOnDisk,
+                ["OWASP:ASI05", "MITRE:T1059"],
+                bloodtest.util.display_path(git_cfg, home_dir),
+                1,
+                "Custom core.hooksPath, core.fsmonitor command, or core.sshCommand in .git/config can trigger arbitrary command execution during git operations.",
+                "core.hooksPath / core.fsmonitor / core.sshCommand",
+                "Verify the hook/fsmonitor/sshCommand target before running git commands in this repository.",
+            )
+        }
+    }
+}
+
+priv fn maybe_scan_instruction_file(
+    path: str,
+    kind: str,
+    home_dir: str,
+    mut seen_paths: Set<str>,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut skill_pins: Vec<bloodtest.model.SkillPin>,
+    mut files_scanned: u64,
+    mut bytes_scanned: u64,
+    mut denied: u64,
+) needs { std.sys.Fs } {
+    let norm = std.path.normalize(path)
+    if !seen_paths.insert(move norm) { return }
+    let .Some(raw) = bloodtest.util.read_regular_file_bounded(path, 10_485_760u64, mut denied) else { return }
+    files_scanned += 1
+    bytes_scanned += raw.len()
+    let disp = bloodtest.util.display_path(path, home_dir)
+    let hash = bloodtest.util.sha256_hex(raw.view_of())
+
+    // Check OpenSSF Model Signing detached signature alongside skill
+    let parent = std.path.parent(path) catch { _ => "" }
+    let has_sig = if !parent.is_empty() {
+        let s1 = std.sys.Fs.exists(std.path.join(parent, "skill.oms.sig")) catch { _ => false }
+        let s2 = std.sys.Fs.exists(std.path.join(parent, "plugin.oms.sig")) catch { _ => false }
+        s1 || s2
+    } else {
+        false
+    }
+
+    skill_pins.push(bloodtest.model.SkillPin {
+        path: disp.clone(),
+        kind: kind.clone(),
+        sha256: hash,
+        signed_oms: has_sig,
+        bytes: raw.len(),
+    })
+
+    scan_instruction_content(raw.view_of(), disp, mut findings)
+}
+
+/// Run Pillar 2: Agentic, MCP, Skill, Rules, Hooks, and Credential-Permission audit.
+pub fn run_agentic_audit(cfg: bloodtest.model.ScanConfig) -> AgenticResult needs { std.sys.Fs } {
+    let findings: Vec<bloodtest.model.Finding> = []
+    let skill_pins: Vec<bloodtest.model.SkillPin> = []
+    let mcps: Vec<bloodtest.model.McpServerSummary> = []
+    let live_secret_fps: Vec<str> = []
+    let seen_paths: Set<str> = Set.new()
+    let files_scanned: u64 = 0
+    let bytes_scanned: u64 = 0
+    let denied: u64 = 0
+    let has_yolo = false
+
+    let root_home = match cfg.custom_root {
+        .Some(r) => bloodtest.util.trim_trailing_slashes(r),
+        .None => bloodtest.util.trim_trailing_slashes(cfg.home_dir),
+    }
+    let ws = match cfg.custom_root {
+        .Some(r) => {
+            let sub = std.path.join(r, "workspace")
+            if (std.sys.Fs.exists(sub) catch { _ => false }) { sub } else { root_home.clone() }
+        },
+        .None => bloodtest.util.trim_trailing_slashes(cfg.workspace_dir),
+    }
+
+    // 1. Workspace instruction / rules files
+    let ws_rules = [
+        "CLAUDE.md",
+        "AGENTS.md",
+        "SKILL.md",
+        ".cursorrules",
+        ".github/copilot-instructions.md",
+        ".claude/CLAUDE.md",
+    ]
+    for rel in ws_rules {
+        let full = std.path.join(ws, rel)
+        maybe_scan_instruction_file(full, "rules", root_home, mut seen_paths, mut findings, mut skill_pins, mut files_scanned, mut bytes_scanned, mut denied)
+    }
+
+    // .cursor/rules/*.mdc and .cursor/rules/*.md
+    let cursor_rules_dir = std.path.join(ws, ".cursor/rules")
+    let cr_walk = bloodtest.util.walk_dir(cursor_rules_dir, 4, true)
+    denied += cr_walk.permission_denied
+    for f in cr_walk.files {
+        if bloodtest.util.has_ext(f.path, ".mdc") || bloodtest.util.has_ext(f.path, ".md") {
+            maybe_scan_instruction_file(f.path, "rules", root_home, mut seen_paths, mut findings, mut skill_pins, mut files_scanned, mut bytes_scanned, mut denied)
+        }
+    }
+
+    // 2. User-global skill & agent instruction directories
+    let skill_dirs = [
+        ".claude/skills",
+        ".agents/skills",
+        ".gemini/skills",
+        ".codex/skills",
+        ".cursor/skills",
+    ]
+    for rel in skill_dirs {
+        let dir = std.path.join(root_home, rel)
+        let w = bloodtest.util.walk_dir(dir, 6, true)
+        denied += w.permission_denied
+        for f in w.files {
+            let base = bloodtest.util.basename(f.path)
+            if base == "SKILL.md" || base == "CLAUDE.md" || base == "AGENTS.md" || bloodtest.util.has_ext(f.path, ".mdc") {
+                maybe_scan_instruction_file(f.path, "skill", root_home, mut seen_paths, mut findings, mut skill_pins, mut files_scanned, mut bytes_scanned, mut denied)
+            }
+        }
+    }
+    // Global root instruction files
+    for rel in [".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md"] {
+        let full = std.path.join(root_home, rel)
+        maybe_scan_instruction_file(full, "global_rules", root_home, mut seen_paths, mut findings, mut skill_pins, mut files_scanned, mut bytes_scanned, mut denied)
+    }
+
+    // 3. MCP & agent JSON configs (repo-local vs user-global, deduplicated by normalized path)
+    let repo_json_configs = [
+        ".mcp.json",
+        ".vscode/mcp.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".cursor/mcp.json",
+    ]
+    for rel in repo_json_configs {
+        let full = std.path.join(ws, rel)
+        let norm = std.path.normalize(full)
+        if !seen_paths.insert(move norm) { continue }
+        let .Some(raw) = bloodtest.util.read_regular_file_bounded(full, 10_485_760u64, mut denied) else { continue }
+        files_scanned += 1
+        bytes_scanned += raw.len()
+        let disp = bloodtest.util.display_path(full, root_home)
+        skill_pins.push(bloodtest.model.SkillPin {
+            path: disp.clone(),
+            kind: "mcp_config",
+            sha256: bloodtest.util.sha256_hex(raw.view_of()),
+            signed_oms: false,
+            bytes: raw.len(),
+        })
+        scan_json_config(raw.view_of(), disp, root_home, true, mut findings, mut mcps, mut live_secret_fps, mut has_yolo)
+    }
+
+    let global_json_configs = [
+        ".claude.json",
+        ".claude/settings.json",
+        ".cursor/mcp.json",
+        ".gemini/settings.json",
+        ".gemini/antigravity-cli/mcp_config.json",
+        ".vscode/mcp.json",
+        "Library/Application Support/Claude/claude_desktop_config.json",
+        ".config/Claude/claude_desktop_config.json",
+    ]
+    for rel in global_json_configs {
+        let full = std.path.join(root_home, rel)
+        let norm = std.path.normalize(full)
+        if !seen_paths.insert(move norm) { continue }
+        let .Some(raw) = bloodtest.util.read_regular_file_bounded(full, 10_485_760u64, mut denied) else { continue }
+        files_scanned += 1
+        bytes_scanned += raw.len()
+        let disp = bloodtest.util.display_path(full, root_home)
+        skill_pins.push(bloodtest.model.SkillPin {
+            path: disp.clone(),
+            kind: "mcp_config",
+            sha256: bloodtest.util.sha256_hex(raw.view_of()),
+            signed_oms: false,
+            bytes: raw.len(),
+        })
+        scan_json_config(raw.view_of(), disp, root_home, false, mut findings, mut mcps, mut live_secret_fps, mut has_yolo)
+    }
+
+    // Cached MCP tool schemas (e.g., ~/.gemini/antigravity-cli/mcp/*/*.json)
+    let mcp_cache_dir = std.path.join(root_home, ".gemini/antigravity-cli/mcp")
+    let mc_walk = bloodtest.util.walk_dir(mcp_cache_dir, 3, true)
+    denied += mc_walk.permission_denied
+    for f in mc_walk.files {
+        if bloodtest.util.has_ext(f.path, ".json") && f.size <= 524_288u64 {
+            let .Some(raw) = bloodtest.util.read_regular_file_bounded(f.path, 524_288u64, mut denied) else { continue }
+            files_scanned += 1
+            bytes_scanned += raw.len()
+            let disp = bloodtest.util.display_path(f.path, root_home)
+            scan_json_config(raw.view_of(), disp, root_home, false, mut findings, mut mcps, mut live_secret_fps, mut has_yolo)
+        }
+    }
+
+    // 4. TOML config (~/.codex/config.toml)
+    let codex_toml = std.path.join(root_home, ".codex/config.toml")
+    if bloodtest.util.read_regular_file_bounded(codex_toml, 4_194_304u64, mut denied) is .Some(raw) {
+        files_scanned += 1
+        bytes_scanned += raw.len()
+        let disp = bloodtest.util.display_path(codex_toml, root_home)
+        skill_pins.push(bloodtest.model.SkillPin {
+            path: disp.clone(),
+            kind: "mcp_config",
+            sha256: bloodtest.util.sha256_hex(raw.view_of()),
+            signed_oms: false,
+            bytes: raw.len(),
+        })
+        scan_toml_config(raw.view_of(), disp, root_home, mut findings, mut mcps, mut live_secret_fps, mut has_yolo)
+    }
+
+    // 5. Workspace automatic tasks & git hooks
+    scan_workspace_hooks_and_tasks(ws, root_home, mut findings, mut files_scanned, mut bytes_scanned, mut denied)
+
+    // 6. POSIX permission checks on sensitive credential files
+    let cred_files = [
+        ".claude/.credentials.json",
+        ".codex/auth.json",
+        ".gemini/oauth_creds.json",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+    ]
+    for rel in cred_files {
+        check_cred_file_perms(std.path.join(root_home, rel), root_home, mut findings, mut denied)
+    }
+
+    // 7. Offline Toxic Flow / Agentjacking Graph Correlator
+    let untrusted_names: Vec<str> = []
+    let sink_names: Vec<str> = []
+    let has_inline_cred = false
+    for m in mcps {
+        if m.untrusted_source { untrusted_names.push(m.name.clone()) }
+        if m.write_or_exec_sink { sink_names.push(m.name.clone()) }
+        if m.has_inline_secret { has_inline_cred = true }
+    }
+    if untrusted_names.len() > 0 && (sink_names.len() > 0 || has_yolo) && (has_yolo || has_inline_cred) {
+        let src_list = std.text.join(untrusted_names, ", ")
+        let sink_list = if sink_names.len() > 0 { std.text.join(sink_names, ", ") } else { "auto-approved local shell" }
+        push_finding(
+            mut findings,
+            "toxic-flow-agentjacking",
+            "Toxic flow detected: untrusted external MCP combined with privileged local sink",
+            if has_yolo { .Critical } else { .High },
+            .ActiveOnDisk,
+            ["OWASP:ASI01", "OWASP:MCP06", "OWASP:MCP10"],
+            "agent-profile",
+            0,
+            "External ingestion MCPs ($src_list) share an agent profile with privileged sinks ($sink_list) and auto-approval or inline credentials.",
+            "$src_list -> $sink_list",
+            "Isolate untrusted external ingestion MCPs from auto-approved shell/write sinks and scope tokens to read-only.",
+        )
+    }
+
+    // 8. Aggregated OpenSSF Model Signing (OMS) summary (single INFO finding, zero per-skill spam)
+    let total_skills: u64 = 0
+    let unsigned_skills: u64 = 0
+    for pin in skill_pins {
+        if pin.kind == "skill" {
+            total_skills += 1
+            if !pin.signed_oms { unsigned_skills += 1 }
+        }
+    }
+    if unsigned_skills > 0 {
+        push_finding(
+            mut findings,
+            "skill-unsigned-oms",
+            "Installed agent skills lack OpenSSF detached signatures (.oms.sig)",
+            .Info,
+            .PresentOrDormant,
+            ["OWASP:ASI04", "OWASP:AST01"],
+            "~/.agents/skills",
+            0,
+            "$unsigned_skills of $total_skills installed skills lack a detached skill.oms.sig / plugin.oms.sig file (presence check only; cryptographic signature verification is offline-deferred). SHA-256 hashes have been pinned for --diff drift detection.",
+            "$unsigned_skills/$total_skills unsigned",
+            "Save this JSON report as a baseline and run bloodtest --diff <baseline.json> to detect silent skill modifications.",
+        )
+    }
+
+    AgenticResult {
+        findings,
+        skill_pins,
+        mcp_servers: mcps,
+        live_secret_fps,
+        files_scanned,
+        bytes_scanned,
+        permission_denied: denied,
+        has_yolo_or_auto_approve: has_yolo,
+    }
+}

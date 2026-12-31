@@ -1,0 +1,312 @@
+namespace bloodtest.model
+
+@derive(Copy, Eq, Show)
+pub enum EvidenceTier {
+    ConfirmedTransmitted,
+    ActiveOnDisk,
+    PresentOrDormant,
+}
+
+pub fn EvidenceTier.as_str(t: EvidenceTier) -> str {
+    match t {
+        .ConfirmedTransmitted => "CONFIRMED_TRANSMITTED",
+        .ActiveOnDisk => "ACTIVE_ON_DISK",
+        .PresentOrDormant => "PRESENT_OR_DORMANT",
+    }
+}
+
+pub fn EvidenceTier.rank(t: EvidenceTier) -> u64 {
+    match t {
+        .ConfirmedTransmitted => 3,
+        .ActiveOnDisk => 2,
+        .PresentOrDormant => 1,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Critical,
+    High,
+    Medium,
+    Low,
+    Info,
+}
+
+pub fn Severity.as_str(s: Severity) -> str {
+    match s {
+        .Critical => "CRITICAL",
+        .High => "HIGH",
+        .Medium => "MEDIUM",
+        .Low => "LOW",
+        .Info => "INFO",
+    }
+}
+
+pub fn Severity.rank(s: Severity) -> u64 {
+    match s {
+        .Critical => 5,
+        .High => 4,
+        .Medium => 3,
+        .Low => 2,
+        .Info => 1,
+    }
+}
+
+pub fn Severity.sarif_level(s: Severity) -> str {
+    match s {
+        .Critical | .High => "error",
+        .Medium => "warning",
+        .Low | .Info => "note",
+    }
+}
+
+pub fn Severity.sarif_score(s: Severity) -> str {
+    match s {
+        .Critical => "9.5",
+        .High => "7.8",
+        .Medium => "5.3",
+        .Low => "3.1",
+        .Info => "1.0",
+    }
+}
+
+pub fn parse_severity(s: str) -> Option<Severity> {
+    let lo = std.text.ascii_lower_str(s)
+    match lo {
+        "critical" => .Some(.Critical),
+        "high" => .Some(.High),
+        "medium" => .Some(.Medium),
+        "low" => .Some(.Low),
+        "info" => .Some(.Info),
+        _ => .None,
+    }
+}
+
+pub fn parse_evidence_tier(s: str) -> Option<EvidenceTier> {
+    let lo = std.text.ascii_lower_str(s)
+    match lo {
+        "confirmed" | "confirmed_transmitted" | "transmitted" => .Some(.ConfirmedTransmitted),
+        "active" | "active_on_disk" => .Some(.ActiveOnDisk),
+        "dormant" | "present" | "present_or_dormant" => .Some(.PresentOrDormant),
+        _ => .None,
+    }
+}
+
+@derive(std.Json)
+pub struct Finding {
+    pub rule_id: str,
+    pub pillar: str,
+    pub title: str,
+    pub severity: str,
+    pub evidence_tier: str,
+    pub standards: Vec<str>,
+    pub file: str,
+    pub line: u64,
+    pub detail: str,
+    pub redacted_match: str,
+    pub fingerprint: str,
+    pub occurrences: u64,
+    pub remediation: str,
+}
+
+@derive(std.Json)
+pub struct SkillPin {
+    pub path: str,
+    pub kind: str,
+    pub sha256: str,
+    pub signed_oms: bool,
+    pub bytes: u64,
+}
+
+@derive(std.Json)
+pub struct McpServerSummary {
+    pub name: str,
+    pub source_file: str,
+    pub transport: str,
+    pub command_or_url: str,
+    pub untrusted_source: bool,
+    pub write_or_exec_sink: bool,
+    pub unpinned_package: bool,
+    pub has_inline_secret: bool,
+}
+
+@derive(std.Json)
+pub struct ProviderStorage {
+    pub provider: str,
+    pub root: str,
+    pub files_scanned: u64,
+    pub bytes_scanned: u64,
+    pub files_skipped: u64,
+    pub bytes_skipped: u64,
+    pub unique_secrets: u64,
+    pub total_occurrences: u64,
+}
+
+@derive(std.Json)
+pub struct OptOutRow {
+    pub tool: str,
+    pub control: str,
+    pub status: str,
+    pub fix_hint: str,
+}
+
+@derive(std.Json)
+pub struct PostureCheck {
+    pub check_id: str,
+    pub control: str,
+    pub status: str,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct DiffEntry {
+    pub kind: str,
+    pub key: str,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct ScanSummary {
+    pub total_findings: u64,
+    pub critical: u64,
+    pub high: u64,
+    pub medium: u64,
+    pub low: u64,
+    pub info: u64,
+    pub active_on_disk: u64,
+    pub present_or_dormant: u64,
+    pub confirmed_transmitted: u64,
+    pub skills_pinned: u64,
+    pub skills_signed_oms: u64,
+    pub mcp_servers: u64,
+    pub files_scanned: u64,
+    pub bytes_scanned: u64,
+    pub permission_denied_count: u64,
+    pub duration_ms: u64,
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub schema_version: str,
+    pub tool_version: str,
+    pub generated_at: str,
+    pub zero_network_mode: bool,
+    pub pure_read_only: bool,
+    pub summary: ScanSummary,
+    pub findings: Vec<Finding>,
+    pub skill_pins: Vec<SkillPin>,
+    pub mcp_servers: Vec<McpServerSummary>,
+    pub provider_storage: Vec<ProviderStorage>,
+    pub opt_out_matrix: Vec<OptOutRow>,
+    pub posture_checks: Vec<PostureCheck>,
+    pub diff_entries: Vec<DiffEntry>,
+}
+
+pub struct ScanConfig {
+    pub home_dir: str,
+    pub workspace_dir: str,
+    pub custom_root: Option<str>,
+    pub include_transcripts: bool,
+    pub include_posture: bool,
+    pub output_json: bool,
+    pub output_sarif: bool,
+    pub diff_path: Option<str>,
+    pub no_color: bool,
+    pub fail_on: Severity,
+    pub fail_on_evidence: Option<EvidenceTier>,
+    pub max_file_bytes: u64,
+}
+
+pub fn severity_from_str(s: str) -> Severity {
+    match s {
+        "CRITICAL" => .Critical,
+        "HIGH" => .High,
+        "MEDIUM" => .Medium,
+        "LOW" => .Low,
+        _ => .Info,
+    }
+}
+
+pub fn tier_from_str(s: str) -> EvidenceTier {
+    match s {
+        "CONFIRMED_TRANSMITTED" => .ConfirmedTransmitted,
+        "ACTIVE_ON_DISK" => .ActiveOnDisk,
+        _ => .PresentOrDormant,
+    }
+}
+
+pub fn finding_cmp(a: Finding, b: Finding) -> Ordering {
+    let sa = severity_from_str(a.severity).rank()
+    let sb = severity_from_str(b.severity).rank()
+    if sa > sb { return .Less }
+    if sa < sb { return .Greater }
+    let ta = tier_from_str(a.evidence_tier).rank()
+    let tb = tier_from_str(b.evidence_tier).rank()
+    if ta > tb { return .Less }
+    if ta < tb { return .Greater }
+    let rc = std.bytes.cmp(a.rule_id, b.rule_id)
+    if rc != .Equal { return rc }
+    let fc = std.bytes.cmp(a.file, b.file)
+    if fc != .Equal { return fc }
+    if a.line < b.line { return .Less }
+    if a.line > b.line { return .Greater }
+    std.bytes.cmp(a.fingerprint, b.fingerprint)
+}
+
+pub fn compute_summary(
+    findings: [Finding],
+    pins: [SkillPin],
+    mcps: [McpServerSummary],
+    files_scanned: u64,
+    bytes_scanned: u64,
+    permission_denied_count: u64,
+    duration_ms: u64,
+) -> ScanSummary {
+    let critical: u64 = 0
+    let high: u64 = 0
+    let medium: u64 = 0
+    let low: u64 = 0
+    let info: u64 = 0
+    let active: u64 = 0
+    let dormant: u64 = 0
+    let confirmed: u64 = 0
+
+    for f in findings {
+        match f.severity {
+            "CRITICAL" => { critical += 1 },
+            "HIGH" => { high += 1 },
+            "MEDIUM" => { medium += 1 },
+            "LOW" => { low += 1 },
+            _ => { info += 1 },
+        }
+        match f.evidence_tier {
+            "CONFIRMED_TRANSMITTED" => { confirmed += 1 },
+            "ACTIVE_ON_DISK" => { active += 1 },
+            _ => { dormant += 1 },
+        }
+    }
+
+    let signed: u64 = 0
+    for p in pins {
+        if p.signed_oms { signed += 1 }
+    }
+
+    ScanSummary {
+        total_findings: findings.len(),
+        critical,
+        high,
+        medium,
+        low,
+        info,
+        active_on_disk: active,
+        present_or_dormant: dormant,
+        confirmed_transmitted: confirmed,
+        skills_pinned: pins.len(),
+        skills_signed_oms: signed,
+        mcp_servers: mcps.len(),
+        files_scanned,
+        bytes_scanned,
+        permission_denied_count,
+        duration_ms,
+    }
+}

@@ -1,0 +1,342 @@
+namespace bloodtest
+
+pub const VERSION: str = "0.1.0"
+
+priv fn usage_text() -> str {
+    "bloodtest v0.1.0 - Zero-network, read-only security audit for your AI dev stack\n\n"
+}
+
+priv fn help_text() -> str {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str(usage_text())
+    b.push_str("USAGE:\n")
+    b.push_str("  bloodtest [OPTIONS]\n\n")
+    b.push_str("OPTIONS:\n")
+    b.push_str("  --path <dir>              Scan a custom synthetic or isolated root directory\n")
+    b.push_str("  --workspace <dir>         Workspace directory to audit (default: current directory)\n")
+    b.push_str("  --json                    Emit structured JSON report to stdout\n")
+    b.push_str("  --sarif                   Emit OASIS SARIF 2.1.0 report to stdout\n")
+    b.push_str("  --diff <prev.json>        Compare current pins, MCPs, and findings against a baseline JSON\n")
+    b.push_str("  --posture                 Opt-in non-root CIS macOS checks (spawns csrutil/spctl/socketfilterfw)\n")
+    b.push_str("  --no-transcripts          Skip multi-GB CLI transcript secret scanning\n")
+    b.push_str("  --all                     Show all findings in terminal scorecard (default caps at 25)\n")
+    b.push_str("  --no-color                Disable ANSI terminal colors\n")
+    b.push_str("  --fail-on <level>         Exit 1 at or above severity: critical|high|medium|low|info (default: high)\n")
+    b.push_str("  --fail-on-evidence <tier> Restrict exit-1 gate to evidence tier: active|dormant\n")
+    b.push_str("  --version, -V             Print version and exit\n")
+    b.push_str("  --help, -h                Print this help text and exit\n\n")
+    b.push_str("EXIT CODES:\n")
+    b.push_str("  0  Clean (no findings at or above threshold)\n")
+    b.push_str("  1  One or more findings at or above --fail-on threshold\n")
+    b.push_str("  2  Usage, config, or I/O error\n")
+    b.to_str() catch { _ => "bloodtest --help\n" }
+}
+
+/// Core pure-read scan orchestration. Notice the effect signature: ZERO Net, ZERO Process!
+pub fn run_scan_core(cfg: bloodtest.model.ScanConfig) -> bloodtest.model.Report needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+
+    let ag = bloodtest.agentic.run_agentic_audit(cfg)
+    let pe = bloodtest.persistence.run_persistence_audit(cfg)
+    let tr = bloodtest.transcripts.run_transcript_scan(cfg)
+
+    // Collect live MCP secret token fingerprints for cross-tier promotion
+    let live_secret_fps: Set<str> = Set.new()
+    for fp in ag.live_secret_fps {
+        live_secret_fps.insert(fp.clone())
+    }
+
+    let findings: Vec<bloodtest.model.Finding> = []
+    for f in move ag.findings {
+        findings.push(bloodtest.model.Finding {
+            file: bloodtest.util.sanitize_output(f.file, 260),
+            detail: bloodtest.util.sanitize_output(f.detail, 400),
+            redacted_match: bloodtest.util.sanitize_output(f.redacted_match, 160),
+            ..f
+        })
+    }
+    for f in move pe.findings {
+        findings.push(bloodtest.model.Finding {
+            file: bloodtest.util.sanitize_output(f.file, 260),
+            detail: bloodtest.util.sanitize_output(f.detail, 400),
+            redacted_match: bloodtest.util.sanitize_output(f.redacted_match, 160),
+            ..f
+        })
+    }
+    for f in move tr.findings {
+        let promoted = live_secret_fps.contains(f.fingerprint)
+        findings.push(bloodtest.model.Finding {
+            evidence_tier: if promoted { "ACTIVE_ON_DISK" } else { f.evidence_tier },
+            file: bloodtest.util.sanitize_output(f.file, 260),
+            detail: bloodtest.util.sanitize_output(f.detail, 400),
+            redacted_match: bloodtest.util.sanitize_output(f.redacted_match, 160),
+            ..f
+        })
+    }
+
+    findings.sort_by(bloodtest.model.finding_cmp)
+
+    let total_files = ag.files_scanned + pe.files_scanned + tr.files_scanned
+    let total_bytes = ag.bytes_scanned + pe.bytes_scanned + tr.bytes_scanned
+    let total_denied = ag.permission_denied + pe.permission_denied + tr.permission_denied
+
+    let t1 = std.sys.Clock.now()
+    let elapsed_ms = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+    let now_str = std.time.format_rfc3339(std.sys.Clock.wall())
+
+    let clean_pins: Vec<bloodtest.model.SkillPin> = []
+    for p in move ag.skill_pins {
+        clean_pins.push(bloodtest.model.SkillPin {
+            path: bloodtest.util.sanitize_output(p.path, 260),
+            ..p
+        })
+    }
+    let clean_mcps: Vec<bloodtest.model.McpServerSummary> = []
+    for m in move ag.mcp_servers {
+        clean_mcps.push(bloodtest.model.McpServerSummary {
+            name: bloodtest.util.sanitize_output(m.name, 120),
+            source_file: bloodtest.util.sanitize_output(m.source_file, 260),
+            command_or_url: bloodtest.util.sanitize_output(m.command_or_url, 180),
+            ..m
+        })
+    }
+
+    let summary = bloodtest.model.compute_summary(
+        findings.view_of(),
+        clean_pins.view_of(),
+        clean_mcps.view_of(),
+        total_files,
+        total_bytes,
+        total_denied,
+        elapsed_ms,
+    )
+
+    bloodtest.model.Report {
+        schema_version: "0.1.0",
+        tool_version: VERSION,
+        generated_at: now_str,
+        zero_network_mode: true,
+        pure_read_only: !cfg.include_posture,
+        summary,
+        findings,
+        skill_pins: clean_pins,
+        mcp_servers: clean_mcps,
+        provider_storage: tr.provider_storage,
+        opt_out_matrix: pe.opt_out_matrix,
+        posture_checks: [],
+        diff_entries: [],
+    }
+}
+
+priv fn should_fail_exit(report: bloodtest.model.Report, cfg: bloodtest.model.ScanConfig) -> bool {
+    let min_sev_rank = cfg.fail_on.rank()
+    let min_tier_rank: u64 = match cfg.fail_on_evidence {
+        .Some(t) => t.rank(),
+        .None => 0u64,
+    }
+    for f in report.findings {
+        let sr = bloodtest.model.severity_from_str(f.severity).rank()
+        let tr = bloodtest.model.tier_from_str(f.evidence_tier).rank()
+        if sr >= min_sev_rank && tr >= min_tier_rank {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let pwd = std.sys.Env.var("PWD") ?? "."
+    let no_color_env = std.sys.Env.var("NO_COLOR").is_some()
+
+    let cfg = bloodtest.model.ScanConfig {
+        home_dir: home,
+        workspace_dir: pwd,
+        custom_root: .None,
+        include_transcripts: true,
+        include_posture: false,
+        output_json: false,
+        output_sarif: false,
+        diff_path: .None,
+        no_color: no_color_env,
+        fail_on: .High,
+        fail_on_evidence: .None,
+        max_file_bytes: 536_870_912u64,
+    }
+
+    let show_all = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--help" | "-h" => {
+                let _ = try std.sys.Stdio.write_out(help_text())
+                return 0u8
+            },
+            "--version" | "-V" => {
+                let _ = try std.sys.Stdio.write_out("bloodtest $VERSION\n")
+                return 0u8
+            },
+            "--json" => { cfg.output_json = true },
+            "--sarif" => { cfg.output_sarif = true },
+            "--posture" => { cfg.include_posture = true },
+            "--no-transcripts" => { cfg.include_transcripts = false },
+            "--all" => { show_all = true },
+            "--no-color" => { cfg.no_color = true },
+            "--path" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("bloodtest: --path requires a directory argument")
+                    return 2u8
+                }
+                i += 1
+                cfg.custom_root = .Some(args[i].clone())
+            },
+            "--workspace" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("bloodtest: --workspace requires a directory argument")
+                    return 2u8
+                }
+                i += 1
+                cfg.workspace_dir = args[i].clone()
+            },
+            "--diff" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("bloodtest: --diff requires a baseline JSON path")
+                    return 2u8
+                }
+                i += 1
+                cfg.diff_path = .Some(args[i].clone())
+            },
+            "--fail-on" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("bloodtest: --fail-on requires a severity (critical|high|medium|low|info)")
+                    return 2u8
+                }
+                i += 1
+                match bloodtest.model.parse_severity(args[i]) {
+                    .Some(s) => { cfg.fail_on = s },
+                    .None => {
+                        std.sys.Stdio.eprintln("bloodtest: invalid --fail-on value '${args[i]}'")
+                        return 2u8
+                    },
+                }
+            },
+            "--fail-on-evidence" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("bloodtest: --fail-on-evidence requires active|dormant")
+                    return 2u8
+                }
+                i += 1
+                match bloodtest.model.parse_evidence_tier(args[i]) {
+                    .Some(t) => { cfg.fail_on_evidence = .Some(t) },
+                    .None => {
+                        std.sys.Stdio.eprintln("bloodtest: invalid --fail-on-evidence value '${args[i]}'")
+                        return 2u8
+                    },
+                }
+            },
+            _ => {
+                std.sys.Stdio.eprintln("bloodtest: unknown option '$a' (run --help)")
+                return 2u8
+            },
+        }
+        i += 1
+    }
+
+    if cfg.output_json && cfg.output_sarif {
+        std.sys.Stdio.eprintln("bloodtest: choose only one of --json or --sarif")
+        return 2u8
+    }
+
+    // Validate --path and --workspace exist, are directories, and are readable
+    if cfg.custom_root is .Some(root_dir) {
+        let st = bloodtest.util.stat_follow(root_dir) catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodtest: --path directory does not exist or is unreadable: $root_dir")
+                return 2u8
+            },
+        }
+        if st.kind != .Dir {
+            std.sys.Stdio.eprintln("bloodtest: --path must be a directory: $root_dir")
+            return 2u8
+        }
+        let _ = std.sys.Fs.list(root_dir) catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodtest: --path directory is not readable: $root_dir")
+                return 2u8
+            },
+        }
+    } else {
+        let wst = bloodtest.util.stat_follow(cfg.workspace_dir) catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodtest: --workspace directory does not exist: ${cfg.workspace_dir}")
+                return 2u8
+            },
+        }
+        if wst.kind != .Dir {
+            std.sys.Stdio.eprintln("bloodtest: --workspace must be a directory: ${cfg.workspace_dir}")
+            return 2u8
+        }
+        let _ = std.sys.Fs.list(cfg.workspace_dir) catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodtest: --workspace directory is not readable: ${cfg.workspace_dir}")
+                return 2u8
+            },
+        }
+    }
+
+    let report = run_scan_core(cfg)
+
+    // Opt-in --posture: only runs subprocesses when explicitly requested
+    if cfg.include_posture {
+        report.posture_checks = bloodtest.persistence.run_macos_posture_checks()
+    }
+
+    // Optional --diff against a previous baseline JSON report
+    if cfg.diff_path is .Some(dp) {
+        let prev_text = std.sys.Fs.read_text(dp) catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodtest: failed to read --diff baseline: $dp")
+                return 2u8
+            },
+        }
+        let prev_report = std.json.decode<bloodtest.model.Report>(prev_text) catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodtest: failed to parse --diff JSON baseline: $dp")
+                return 2u8
+            },
+        }
+        report.diff_entries = bloodtest.output.compute_diff(prev_report, report, cfg.include_transcripts)
+    }
+
+    let out_str = if cfg.output_json {
+        bloodtest.output.render_json(report)
+    } else if cfg.output_sarif {
+        bloodtest.output.render_sarif(report)
+    } else {
+        bloodtest.output.render_scorecard(report, cfg.no_color, show_all)
+    }
+
+    let write_res = try std.sys.Stdio.write_out(out_str)
+    if write_res.is_err() { return 2u8 }
+    if cfg.output_json || cfg.output_sarif {
+        let _ = try std.sys.Stdio.write_out("\n")
+    }
+
+    if should_fail_exit(report, cfg) { 1u8 } else { 0u8 }
+}
+
+/// Entrypoint: wires ONLY non-network effect layers (NO std.sys.Host, NO Net, NO Dns, NO TlsRoots).
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.tasks.PoolTasks
+    } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

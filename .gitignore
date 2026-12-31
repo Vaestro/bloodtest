@@ -1,0 +1,14 @@
+# Build outputs
+/bloodtest
+/target/
+benchmarks/rust/target/
+benchmarks/corpus/
+benchmarks/results.json
+*.out
+*.profraw
+*.profdata
+.blood/
+blood-cache/
+.DS_Store
+__pycache__/
+*.pyc

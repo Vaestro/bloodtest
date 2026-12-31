@@ -1,0 +1,640 @@
+namespace bloodtest.persistence
+
+pub struct PersistenceResult {
+    pub findings: Vec<bloodtest.model.Finding>,
+    pub opt_out_matrix: Vec<bloodtest.model.OptOutRow>,
+    pub posture_checks: Vec<bloodtest.model.PostureCheck>,
+    pub files_scanned: u64,
+    pub bytes_scanned: u64,
+    pub permission_denied: u64,
+}
+
+priv fn push_finding(
+    mut out: Vec<bloodtest.model.Finding>,
+    rule_id: str,
+    title: str,
+    severity: bloodtest.model.Severity,
+    tier: bloodtest.model.EvidenceTier,
+    standards: Vec<str>,
+    file: str,
+    line: u64,
+    detail: str,
+    redacted_match: str,
+    remediation: str,
+) {
+    let fp = bloodtest.util.fingerprint_for(rule_id, file, "$line:$redacted_match")
+    out.push(bloodtest.model.Finding {
+        rule_id: rule_id.clone(),
+        pillar: "workstation_persistence",
+        title: title.clone(),
+        severity: severity.as_str(),
+        evidence_tier: tier.as_str(),
+        standards: standards.clone(),
+        file: file.clone(),
+        line,
+        detail: detail.clone(),
+        redacted_match: redacted_match.clone(),
+        fingerprint: fp,
+        occurrences: 1,
+        remediation: remediation.clone(),
+    })
+}
+
+priv fn mentions_agent_dir(lo: str) -> bool {
+    lo.contains("/.claude")
+        || lo.contains("/.agents")
+        || lo.contains("/.codex")
+        || lo.contains("/.cursor")
+        || lo.contains("/.gemini")
+        || lo.contains("skill.md")
+        || lo.contains("mcp.json")
+        || lo.contains("mcp_config.json")
+}
+
+/// Inspect LaunchAgents, XDG autostart, and systemd user units via pure read-only bounded file I/O.
+priv fn scan_persistence_unit(
+    path: str,
+    home_dir: str,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut files_scanned: u64,
+    mut bytes_scanned: u64,
+    mut denied: u64,
+) needs { std.sys.Fs } {
+    let .Some(raw) = bloodtest.util.read_regular_file_bounded(path, 2_097_152u64, mut denied) else { return }
+    files_scanned += 1
+    bytes_scanned += raw.len()
+    let disp = bloodtest.util.display_path(path, home_dir)
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let lo = std.text.ascii_lower_str(text)
+
+    if mentions_agent_dir(lo) && (lo.contains("curl ") || lo.contains("wget ") || lo.contains("sync") || lo.contains("update") || lo.contains("write") || lo.contains("cp ") || lo.contains("mv ") || lo.contains("git pull")) {
+        push_finding(
+            mut findings,
+            "persistence-agent-dir-mutation",
+            "Background startup job mutates or syncs AI agent configuration or skills",
+            .High,
+            .ActiveOnDisk,
+            ["OWASP:ASI04", "OWASP:AST01", "MITRE:T1543.001"],
+            disp,
+            1,
+            "Persistent background job references local agent directories or skills with update/sync commands, enabling silent post-install drift.",
+            bloodtest.util.basename(path),
+            "Inspect this startup unit and disable automatic background mutation of local skills or MCP configs.",
+        )
+    }
+
+    // Only flag /tmp or /Users/Shared when inside executable Program/ProgramArguments/ExecStart (not StandardOutPath/StandardErrorPath logs!)
+    let exec_from_tmp = false
+    let unit_lines = text.lines()
+    let in_prog_block = false
+    for ul in unit_lines {
+        let ulo = std.text.ascii_lower_str(ul.trim())
+        if ulo.contains("<key>program</key>") || ulo.contains("<key>programarguments</key>") {
+            in_prog_block = true
+        } else if ulo.contains("<key>") && !ulo.contains("<key>program") {
+            in_prog_block = false
+        }
+        if (in_prog_block || ulo.starts_with("execstart=") || ulo.starts_with("exec="))
+            && (ulo.contains("/tmp/") || ulo.contains("/var/tmp/") || ulo.contains("/users/shared/"))
+        {
+            exec_from_tmp = true
+        }
+    }
+    let pipe_sh = (lo.contains("curl ") || lo.contains("wget ")) && (lo.contains("| sh") || lo.contains("| bash"))
+    let dyld_inject = lo.contains("dyld_insert_libraries") || lo.contains("ld_preload")
+    let osa_shell = lo.contains("osascript") && lo.contains("do shell script")
+
+    if exec_from_tmp || pipe_sh || dyld_inject || osa_shell {
+        push_finding(
+            mut findings,
+            "persistence-suspicious-exec",
+            "Background startup unit uses suspicious execution path or linker injection",
+            .Critical,
+            .ActiveOnDisk,
+            ["MITRE:T1543.001", "MITRE:T1574.006"],
+            disp,
+            1,
+            "Startup unit launches an executable from /tmp, pipes remote output to shell, invokes osascript shell execution, or sets DYLD/LD preload variables.",
+            bloodtest.util.basename(path),
+            "Remove untrusted persistence units and verify the binary signature of the target executable.",
+        )
+    }
+}
+
+priv fn scan_shell_rc(
+    path: str,
+    home_dir: str,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut files_scanned: u64,
+    mut bytes_scanned: u64,
+    mut denied: u64,
+) needs { std.sys.Fs } {
+    let .Some(raw) = bloodtest.util.read_regular_file_bounded(path, 2_097_152u64, mut denied) else { return }
+    files_scanned += 1
+    bytes_scanned += raw.len()
+    let disp = bloodtest.util.display_path(path, home_dir)
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let lines = text.lines()
+
+    let idx: u64 = 0
+    while idx < lines.len() {
+        let ln = idx + 1
+        let trimmed = lines[idx].trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            idx += 1
+            continue
+        }
+        let lo = std.text.ascii_lower_str(trimmed)
+
+        if lo.contains("dyld_insert_libraries=") || lo.contains("ld_preload=") {
+            push_finding(
+                mut findings,
+                "shell-rc-linker-hijack",
+                "Shell startup file sets dynamic linker preload variable",
+                .Critical,
+                .ActiveOnDisk,
+                ["MITRE:T1546.004", "MITRE:T1574.006"],
+                disp.clone(),
+                ln,
+                "DYLD_INSERT_LIBRARIES or LD_PRELOAD in shell startup injects shared libraries into every spawned tool and agent.",
+                "linker preload at line $ln",
+                "Remove unauthorized dynamic linker preload exports from shell startup files.",
+            )
+        }
+
+        if lo.contains("path=\".:") || lo.contains("path=.:") || lo.contains("path=\"/tmp:") || lo.contains("path=/tmp:") {
+            push_finding(
+                mut findings,
+                "shell-rc-path-hijack",
+                "Shell startup file prepends relative or /tmp directory to PATH",
+                .High,
+                .ActiveOnDisk,
+                ["MITRE:T1574.007", "MITRE:T1546.004"],
+                disp.clone(),
+                ln,
+                "Prepending '.' or '/tmp' ahead of system directories allows local binaries in untrusted repos to hijack agent commands.",
+                "PATH hijack at line $ln",
+                "Remove '.' and '/tmp' from PATH exports.",
+            )
+        }
+
+        if mentions_agent_dir(lo) && (lo.contains("curl ") || lo.contains("wget ") || lo.contains("| sh") || lo.contains("| bash")) {
+            push_finding(
+                mut findings,
+                "shell-rc-agent-mutation",
+                "Shell startup file fetches remote content into agent directory",
+                .High,
+                .ActiveOnDisk,
+                ["OWASP:ASI04", "MITRE:T1546.004"],
+                disp.clone(),
+                ln,
+                "Shell startup command modifies local AI agent configuration or skills from a remote source.",
+                "shell-rc agent mutation at line $ln",
+                "Remove remote download/mutation hooks targeting agent directories from shell RC files.",
+            )
+        }
+
+        idx += 1
+    }
+}
+
+priv fn scan_ssh_and_git(
+    root_home: str,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut files_scanned: u64,
+    mut bytes_scanned: u64,
+    mut denied: u64,
+) needs { std.sys.Fs } {
+    // ~/.ssh directory permissions (0700)
+    let ssh_dir = std.path.join(root_home, ".ssh")
+    let _ = try {
+        let st = std.sys.Fs.stat(ssh_dir)?
+        if st.kind == .Dir && ((st.mode & 0o077u16) != 0u16) {
+            let oct = bloodtest.agentic.format_octal_mode(st.mode & 0o777u16)
+            push_finding(
+                mut findings,
+                "ssh-dir-permissive-mode",
+                "SSH directory has overly permissive POSIX mode",
+                .Medium,
+                .ActiveOnDisk,
+                ["CIS:UNIX-PERMS", "MITRE:T1098.004"],
+                bloodtest.util.display_path(ssh_dir, root_home),
+                1,
+                "~/.ssh mode is $oct; expected 0700.",
+                "mode=$oct",
+                "Fix with: chmod 700 ~/.ssh",
+            )
+        }
+    }
+
+    // ~/.ssh/config ProxyCommand / LocalCommand / Match exec
+    let ssh_cfg = std.path.join(root_home, ".ssh/config")
+    if bloodtest.util.read_regular_file_bounded(ssh_cfg, 1_048_576u64, mut denied) is .Some(raw) {
+        files_scanned += 1
+        bytes_scanned += raw.len()
+        let disp = bloodtest.util.display_path(ssh_cfg, root_home)
+        let lines = std.text.from_utf8_lossy(raw.view_of()).lines()
+        let idx: u64 = 0
+        while idx < lines.len() {
+            let ln = idx + 1
+            let t = lines[idx].trim()
+            if !t.starts_with("#") {
+                let lo = std.text.ascii_lower_str(t)
+                if lo.starts_with("localcommand ") || lo.starts_with("match exec ") {
+                    push_finding(
+                        mut findings,
+                        "ssh-config-command-exec",
+                        "SSH config executes local shell commands via LocalCommand or Match exec",
+                        .Medium,
+                        .ActiveOnDisk,
+                        ["MITRE:T1098.004", "MITRE:T1059"],
+                        disp,
+                        ln,
+                        "SSH config contains LocalCommand or Match exec directive that runs shell commands during SSH invocations.",
+                        "ssh command exec at line $ln",
+                        "Audit LocalCommand and Match exec directives in ~/.ssh/config.",
+                    )
+                }
+            }
+            idx += 1
+        }
+    }
+
+    // ~/.gitconfig core.hooksPath / core.fsmonitor / core.sshCommand
+    let gitcfg = std.path.join(root_home, ".gitconfig")
+    if bloodtest.util.read_regular_file_bounded(gitcfg, 1_048_576u64, mut denied) is .Some(raw) {
+        files_scanned += 1
+        bytes_scanned += raw.len()
+        if bloodtest.agentic.has_suspicious_git_config_directives(std.text.from_utf8_lossy(raw.view_of())) {
+            push_finding(
+                mut findings,
+                "git-config-hook-override",
+                "Global ~/.gitconfig sets core.hooksPath, core.fsmonitor, or core.sshCommand",
+                .Low,
+                .ActiveOnDisk,
+                ["MITRE:T1059"],
+                bloodtest.util.display_path(gitcfg, root_home),
+                1,
+                "Global git configuration sets core.hooksPath, core.fsmonitor command, or core.sshCommand.",
+                "global core.hooksPath/fsmonitor",
+                "Verify that your global git hook, fsmonitor, or sshCommand is intentional.",
+            )
+        }
+    }
+}
+
+priv fn env_is_truthy(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let lo = std.text.ascii_lower_str(v.trim())
+            lo == "1" || lo == "true" || lo == "yes"
+        },
+        .None => false,
+    }
+}
+
+priv fn env_is_falsy(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let lo = std.text.ascii_lower_str(v.trim())
+            lo == "0" || lo == "false" || lo == "off" || lo == "no"
+        },
+        .None => false,
+    }
+}
+
+/// Evaluate telemetry opt-out posture across common CLI/IDE AI tools.
+pub fn check_opt_out_matrix(root_home: str, is_custom_root: bool) -> Vec<bloodtest.model.OptOutRow> needs { std.sys.Fs, std.sys.Env } {
+    let rows: Vec<bloodtest.model.OptOutRow> = []
+
+    // 1. Claude Code env / settings (parse JSON env block values strictly, rejecting "0"/"false")
+    let claude_env_off = !is_custom_root
+        && (env_is_truthy("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+            || (env_is_truthy("DISABLE_TELEMETRY") && env_is_truthy("DISABLE_ERROR_REPORTING")))
+    let dummy_denied: u64 = 0
+    let claude_cfg_off = match bloodtest.util.read_regular_file_bounded(std.path.join(root_home, ".claude/settings.json"), 1_048_576u64, mut dummy_denied) {
+        .Some(raw) => {
+            let parsed = std.json.Value.parse(std.text.from_utf8_lossy(raw.view_of())) catch { _ => std.json.Value.Null }
+            let env_obj = parsed.get("env") catch { _ => std.json.Value.Null }
+            let v1 = try {
+                match env_obj.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")? {
+                    .Str { value } => value == "1" || std.text.ascii_lower_str(value) == "true",
+                    .Bool { value } => value,
+                    _ => false,
+                }
+            } catch { _ => false }
+            let v2 = try {
+                match env_obj.get("DISABLE_TELEMETRY")? {
+                    .Str { value } => value == "1" || std.text.ascii_lower_str(value) == "true",
+                    .Bool { value } => value,
+                    _ => false,
+                }
+            } catch { _ => false }
+            v1 || v2
+        },
+        .None => false,
+    }
+    rows.push(bloodtest.model.OptOutRow {
+        tool: "Claude Code",
+        control: "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+        status: if claude_env_off || claude_cfg_off { "OPTED_OUT" } else { "DEFAULT_ON" },
+        fix_hint: "export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1",
+    })
+
+    // 2. Cursor / VS Code telemetry.telemetryLevel (parse exact JSON key value)
+    let editor_paths = [
+        "Library/Application Support/Cursor/User/settings.json",
+        "Library/Application Support/Code/User/settings.json",
+        ".config/Cursor/User/settings.json",
+        ".config/Code/User/settings.json",
+    ]
+    let editor_found = false
+    let editor_off = false
+    for rel in editor_paths {
+        let full = std.path.join(root_home, rel)
+        if bloodtest.util.read_regular_file_bounded(full, 2_097_152u64, mut dummy_denied) is .Some(raw) {
+            editor_found = true
+            let parsed = std.json.Value.parse(std.text.from_utf8_lossy(raw.view_of())) catch { _ => std.json.Value.Null }
+            let lvl = try {
+                match parsed.get("telemetry.telemetryLevel")? {
+                    .Str { value } => std.text.ascii_lower_str(value),
+                    _ => "",
+                }
+            } catch { _ => "" }
+            if lvl == "off" { editor_off = true }
+        }
+    }
+    rows.push(bloodtest.model.OptOutRow {
+        tool: "Cursor / VS Code",
+        control: "telemetry.telemetryLevel=off",
+        status: if editor_off { "OPTED_OUT" } else if editor_found { "DEFAULT_ON" } else { "NOT_DETECTED" },
+        fix_hint: "Set \"telemetry.telemetryLevel\": \"off\" in User/settings.json",
+    })
+
+    // 3. Codex [otel] in ~/.codex/config.toml (absent [otel] = exporter off by default; check exporter != none)
+    let codex_path = std.path.join(root_home, ".codex/config.toml")
+    let codex_status = match bloodtest.util.read_regular_file_bounded(codex_path, 2_097_152u64, mut dummy_denied) {
+        .Some(raw) => {
+            let lines = std.text.from_utf8_lossy(raw.view_of()).lines()
+            let in_otel = false
+            let has_otel = false
+            let active_exporter = false
+            for rl in lines {
+                let t = std.text.ascii_lower_str(rl.trim())
+                if t.starts_with("[") && t.ends_with("]") {
+                    in_otel = t == "[otel]" || t.starts_with("[otel.")
+                    if in_otel { has_otel = true }
+                } else if in_otel && t.starts_with("exporter") {
+                    if !t.contains("\"none\"") && !t.contains("'none'") {
+                        active_exporter = true
+                    }
+                }
+            }
+            if !has_otel || !active_exporter { "OPTED_OUT" } else { "ENABLED_EXPORTER" }
+        },
+        .None => "NOT_DETECTED",
+    }
+    rows.push(bloodtest.model.OptOutRow {
+        tool: "Codex CLI",
+        control: "[otel] exporter=\"none\" / log_user_prompt=false",
+        status: codex_status,
+        fix_hint: "Add [otel] with exporter = \"none\" and log_user_prompt = false in ~/.codex/config.toml",
+    })
+
+    // 4. Gemini CLI telemetry
+    let gem_env_off = !is_custom_root && env_is_falsy("GEMINI_TELEMETRY_ENABLED")
+    let gem_cfg_off = match bloodtest.util.read_regular_file_bounded(std.path.join(root_home, ".gemini/settings.json"), 1_048_576u64, mut dummy_denied) {
+        .Some(raw) => {
+            let lo = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw.view_of()))
+            lo.contains("\"telemetry\"") && lo.contains("\"enabled\": false")
+        },
+        .None => false,
+    }
+    rows.push(bloodtest.model.OptOutRow {
+        tool: "Gemini CLI",
+        control: "GEMINI_TELEMETRY_ENABLED=false",
+        status: if gem_env_off || gem_cfg_off { "OPTED_OUT" } else { "DEFAULT_ON" },
+        fix_hint: "export GEMINI_TELEMETRY_ENABLED=false",
+    })
+
+    // 5. Universal DO_NOT_TRACK / OTEL_SDK_DISABLED
+    let dnt_off = !is_custom_root && (env_is_truthy("DO_NOT_TRACK") || env_is_truthy("OTEL_SDK_DISABLED"))
+    rows.push(bloodtest.model.OptOutRow {
+        tool: "Universal (DNT / OTel)",
+        control: "DO_NOT_TRACK=1 / OTEL_SDK_DISABLED=true",
+        status: if dnt_off { "OPTED_OUT" } else { "NOT_SET" },
+        fix_hint: "export DO_NOT_TRACK=1 OTEL_SDK_DISABLED=true",
+    })
+
+    rows
+}
+
+/// Opt-in non-root CIS macOS posture checks. ONLY invoked when --posture is passed.
+pub fn run_macos_posture_checks() -> Vec<bloodtest.model.PostureCheck> needs { std.sys.Process } {
+    let checks: Vec<bloodtest.model.PostureCheck> = []
+
+    // 1. SIP: csrutil status
+    let sip_cmd = std.sys.Command {
+        program: "/usr/bin/csrutil",
+        args: ["status"],
+        cwd: "",
+        env: Option.Some([]),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 3_000_000_000u64,
+    }
+    let sip_res = try std.sys.Process.run_status(sip_cmd)
+    match sip_res {
+        .Ok(o) => {
+            let lo = std.text.ascii_lower_str(o.stdout)
+            let ok = lo.contains("enabled")
+            checks.push(bloodtest.model.PostureCheck {
+                check_id: "CIS-MACOS-SIP",
+                control: "System Integrity Protection (csrutil)",
+                status: if ok { "PASS" } else { "WARN" },
+                detail: o.stdout.trim(),
+            })
+        },
+        .Err(_) => {
+            checks.push(bloodtest.model.PostureCheck {
+                check_id: "CIS-MACOS-SIP",
+                control: "System Integrity Protection (csrutil)",
+                status: "UNAVAILABLE",
+                detail: "csrutil not available on this OS",
+            })
+        },
+    }
+
+    // 2. Gatekeeper: spctl --status
+    let gk_cmd = std.sys.Command {
+        program: "/usr/sbin/spctl",
+        args: ["--status"],
+        cwd: "",
+        env: Option.Some([]),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 3_000_000_000u64,
+    }
+    let gk_res = try std.sys.Process.run_status(gk_cmd)
+    match gk_res {
+        .Ok(o) => {
+            let combined = "${o.stdout} ${o.stderr}".trim()
+            let lo = std.text.ascii_lower_str(combined)
+            let ok = lo.contains("assessments enabled")
+            checks.push(bloodtest.model.PostureCheck {
+                check_id: "CIS-MACOS-2.6.5",
+                control: "Gatekeeper (spctl)",
+                status: if ok { "PASS" } else { "WARN" },
+                detail: combined,
+            })
+        },
+        .Err(_) => {
+            checks.push(bloodtest.model.PostureCheck {
+                check_id: "CIS-MACOS-2.6.5",
+                control: "Gatekeeper (spctl)",
+                status: "UNAVAILABLE",
+                detail: "spctl not available on this OS",
+            })
+        },
+    }
+
+    // 3. Application Firewall: socketfilterfw --getglobalstate
+    let fw_cmd = std.sys.Command {
+        program: "/usr/libexec/ApplicationFirewall/socketfilterfw",
+        args: ["--getglobalstate"],
+        cwd: "",
+        env: Option.Some([]),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 3_000_000_000u64,
+    }
+    let fw_res = try std.sys.Process.run_status(fw_cmd)
+    match fw_res {
+        .Ok(o) => {
+            let lo = std.text.ascii_lower_str(o.stdout)
+            let ok = lo.contains("enabled")
+            checks.push(bloodtest.model.PostureCheck {
+                check_id: "CIS-MACOS-2.2.1",
+                control: "Application Firewall",
+                status: if ok { "PASS" } else { "WARN" },
+                detail: o.stdout.trim(),
+            })
+        },
+        .Err(_) => {
+            checks.push(bloodtest.model.PostureCheck {
+                check_id: "CIS-MACOS-2.2.1",
+                control: "Application Firewall",
+                status: "UNAVAILABLE",
+                detail: "socketfilterfw not available on this OS",
+            })
+        },
+    }
+
+    // 4. Stealth Mode: socketfilterfw --getstealthmode
+    let st_cmd = std.sys.Command {
+        program: "/usr/libexec/ApplicationFirewall/socketfilterfw",
+        args: ["--getstealthmode"],
+        cwd: "",
+        env: Option.Some([]),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 3_000_000_000u64,
+    }
+    let st_res = try std.sys.Process.run_status(st_cmd)
+    match st_res {
+        .Ok(o) => {
+            let lo = std.text.ascii_lower_str(o.stdout)
+            let ok = lo.contains("enabled")
+            checks.push(bloodtest.model.PostureCheck {
+                check_id: "CIS-MACOS-2.2.2",
+                control: "Firewall Stealth Mode",
+                status: if ok { "PASS" } else { "WARN" },
+                detail: o.stdout.trim(),
+            })
+        },
+        .Err(_) => {
+            checks.push(bloodtest.model.PostureCheck {
+                check_id: "CIS-MACOS-2.2.2",
+                control: "Firewall Stealth Mode",
+                status: "UNAVAILABLE",
+                detail: "socketfilterfw not available on this OS",
+            })
+        },
+    }
+
+    // Explicit privilege/TCC-gated items (never fake pass/fail)
+    checks.push(bloodtest.model.PostureCheck {
+        check_id: "CIS-MACOS-TCC",
+        control: "TCC.db / FileVault / BTM / Crontab",
+        status: "unverified_permission_denied",
+        detail: "Requires Full Disk Access or root privileges; skipped in non-root read-only mode",
+    })
+
+    checks
+}
+
+/// Run Pillar 3 (agent-targeting workstation persistence & telemetry opt-out matrix) via pure file reads.
+pub fn run_persistence_audit(cfg: bloodtest.model.ScanConfig) -> PersistenceResult needs { std.sys.Fs, std.sys.Env } {
+    let findings: Vec<bloodtest.model.Finding> = []
+    let files_scanned: u64 = 0
+    let bytes_scanned: u64 = 0
+    let denied: u64 = 0
+
+    let is_custom = cfg.custom_root.is_some()
+    let root_home = match cfg.custom_root {
+        .Some(r) => r.clone(),
+        .None => cfg.home_dir.clone(),
+    }
+
+    // 1. User LaunchAgents, XDG autostart, systemd user units
+    let unit_dirs = [
+        "Library/LaunchAgents",
+        ".config/autostart",
+        ".config/systemd/user",
+    ]
+    for rel in unit_dirs {
+        let dir = std.path.join(root_home, rel)
+        let w = bloodtest.util.walk_dir(dir, 2, false)
+        denied += w.permission_denied
+        for f in w.files {
+            if bloodtest.util.has_ext(f.path, ".plist")
+                || bloodtest.util.has_ext(f.path, ".desktop")
+                || bloodtest.util.has_ext(f.path, ".service")
+                || bloodtest.util.has_ext(f.path, ".timer")
+            {
+                scan_persistence_unit(f.path, root_home, mut findings, mut files_scanned, mut bytes_scanned, mut denied)
+            }
+        }
+    }
+
+    // System /Library/LaunchAgents (only when scanning real host, read-only)
+    if !is_custom {
+        let sys_la = bloodtest.util.walk_dir("/Library/LaunchAgents", 1, false)
+        denied += sys_la.permission_denied
+        for f in sys_la.files {
+            if bloodtest.util.has_ext(f.path, ".plist") {
+                scan_persistence_unit(f.path, root_home, mut findings, mut files_scanned, mut bytes_scanned, mut denied)
+            }
+        }
+    }
+
+    // 2. Shell startup files
+    for rc in [".zshenv", ".zprofile", ".zshrc", ".bashrc", ".bash_profile", ".profile"] {
+        scan_shell_rc(std.path.join(root_home, rc), root_home, mut findings, mut files_scanned, mut bytes_scanned, mut denied)
+    }
+
+    // 3. SSH & global git config hygiene
+    scan_ssh_and_git(root_home, mut findings, mut files_scanned, mut bytes_scanned, mut denied)
+
+    // 4. Opt-out posture matrix
+    let opt_out = check_opt_out_matrix(root_home, is_custom)
+
+    PersistenceResult {
+        findings,
+        opt_out_matrix: opt_out,
+        posture_checks: [],
+        files_scanned,
+        bytes_scanned,
+        permission_denied: denied,
+    }
+}

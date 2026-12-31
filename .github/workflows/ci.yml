@@ -20,12 +20,13 @@ jobs:
           curl -fsSL --retry 3 -o "/tmp/${ARCHIVE}" "https://github.com/anomalyco/blood/releases/download/v${VER}/${ARCHIVE}"
           echo "${EXPECTED_SHA}  /tmp/${ARCHIVE}" | shasum -a 256 -c -
           mkdir -p "$HOME/.blood/toolchains/v${VER}" "$HOME/.blood/bin"
-          tar -xzf "/tmp/${ARCHIVE}" -C "$HOME/.blood/toolchains/v${VER}" --strip-components=1 2>/dev/null || tar -xzf "/tmp/${ARCHIVE}" -C "$HOME/.blood/toolchains/v${VER}"
+          tar -xzf "/tmp/${ARCHIVE}" -C "$HOME/.blood/toolchains/v${VER}"
           if [ ! -x "$HOME/.blood/toolchains/v${VER}/blood" ]; then
-            SUBDIR=$(find "$HOME/.blood/toolchains/v${VER}" -maxdepth 2 -name blood -type f -perm +111 | head -n1)
+            SUBDIR=$(find "$HOME/.blood/toolchains/v${VER}" -maxdepth 3 -name blood -type f | head -n1)
             test -n "$SUBDIR"
             mv "$(dirname "$SUBDIR")"/* "$HOME/.blood/toolchains/v${VER}/" 2>/dev/null || true
           fi
+          chmod +x "$HOME/.blood/toolchains/v${VER}/blood"
           ln -sfn "toolchains/v${VER}" "$HOME/.blood/default"
           ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"

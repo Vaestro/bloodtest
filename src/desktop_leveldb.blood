@@ -1,0 +1,554 @@
+namespace bloodtest.desktop_leveldb
+
+pub const LEVELDB_TABLE_MAGIC: u64 = 0xdb4775248b80fb57u64
+pub const WAL_BLOCK_SIZE: u64 = 32_768u64
+pub const MAX_SNAPPY_OUT: u64 = 4_194_304u64
+
+pub struct LevelDbHit {
+    pub app: str,
+    pub family: str,
+    pub origin: str,
+    pub key_sample: str,
+    pub tombstoned: bool,
+    pub abs_path: str,
+    pub disp_path: str,
+}
+
+pub struct LevelDbResult {
+    pub findings: Vec<bloodtest.model.Finding>,
+    pub evidence: Vec<bloodtest.model.EvidenceArtifact>,
+    pub files_scanned: u64,
+    pub bytes_scanned: u64,
+    pub permission_denied: u64,
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    if off + 4 > b.len() { return 0u32 }
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8u32)
+        | (b[off + 2].to_u32() << 16u32)
+        | (b[off + 3].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    if off + 8 > b.len() { return 0u64 }
+    let lo = read_u32_le(b, off).to_u64()
+    let hi = read_u32_le(b, off + 4).to_u64()
+    lo | (hi << 32u64)
+}
+
+/// Decode an unsigned base-128 varint safely with overflow guard (max 10 bytes).
+pub fn read_varint64(src: [u8], mut pos: u64) -> Option<u64> {
+    let val: u64 = 0
+    let shift: u64 = 0
+    let steps: u64 = 0
+    while pos < src.len() && steps < 10 {
+        let b = src[pos]
+        pos += 1
+        let low = (b & 0x7Fu8).to_u64()
+        if shift >= 64 || (shift == 63 && low > 1) { return .None }
+        val = val | (low << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Some(val)
+        }
+        shift += 7
+        steps += 1
+    }
+    .None
+}
+
+/// Pure-Blood Snappy block decompressor with strict output-size, expansion-ratio, and copy-offset bounds checking.
+pub fn snappy_decompress(src: [u8], max_out: u64) -> Option<Vec<u8>> {
+    let pos: u64 = 0
+    let .Some(expected_len) = read_varint64(src, mut pos) else { return .None }
+    let ratio_cap = src.len() * 24u64 + 64u64
+    let eff_cap = if ratio_cap < max_out { ratio_cap } else { max_out }
+    if expected_len > eff_cap { return .None }
+
+    let out = std.bytes.Bytes.with_capacity(expected_len)
+    while pos < src.len() {
+        let tag = src[pos]
+        pos += 1
+        let tag_type = tag & 0x03u8
+        if tag_type == 0u8 {
+            // Literal run
+            let len_code = (tag >> 2u8).to_u64()
+            let lit_len: u64 = if len_code < 60 {
+                len_code + 1
+            } else {
+                let extra_bytes = len_code - 59
+                if pos + extra_bytes > src.len() { return .None }
+                let acc: u64 = 0
+                let k: u64 = 0
+                while k < extra_bytes {
+                    acc = acc | (src[pos + k].to_u64() << (k * 8u64))
+                    k += 1
+                }
+                pos += extra_bytes
+                acc + 1
+            }
+            if lit_len == 0 || pos + lit_len > src.len() || out.len() + lit_len > expected_len {
+                return .None
+            }
+            out.push_bytes(src[pos..pos + lit_len])
+            pos += lit_len
+        } else {
+            // Copy with 1-, 2-, or 4-byte offset
+            let (copy_len, offset): (u64, u64) = if tag_type == 1u8 {
+                if pos >= src.len() { return .None }
+                let cl = ((tag >> 2u8) & 0x07u8).to_u64() + 4u64
+                let off = (((tag >> 5u8).to_u64()) << 8u64) | src[pos].to_u64()
+                pos += 1
+                (cl, off)
+            } else if tag_type == 2u8 {
+                if pos + 2 > src.len() { return .None }
+                let cl = (tag >> 2u8).to_u64() + 1u64
+                let off = src[pos].to_u64() | (src[pos + 1].to_u64() << 8u64)
+                pos += 2
+                (cl, off)
+            } else {
+                if pos + 4 > src.len() { return .None }
+                let cl = (tag >> 2u8).to_u64() + 1u64
+                let off = read_u32_le(src, pos).to_u64()
+                pos += 4
+                (cl, off)
+            }
+            if offset == 0 || offset > out.len() || out.len() + copy_len > expected_len {
+                return .None
+            }
+            // Byte-by-byte copy handles overlapping RLE copies (offset < copy_len)
+            let c: u64 = 0
+            while c < copy_len {
+                let b = out.view_of()[out.len() - offset]
+                out.push_byte(b)
+                c += 1
+            }
+        }
+    }
+    if out.len() != expected_len { return .None }
+    .Some(out.into_vec())
+}
+
+/// Decode Chromium Local Storage key bytes: `_<origin>\x00<enc><key>` (handles \x01 Latin-1 and \x00 UTF-16LE).
+priv fn parse_ls_key(raw_key: [u8]) -> (str, str) {
+    if raw_key.len() < 4 || raw_key[0] != '_' {
+        return ("", std.text.from_utf8_lossy(raw_key))
+    }
+    let nul = std.bytes.find_byte(raw_key, 1, raw_key.len(), 0u8)
+    if nul >= raw_key.len() {
+        return ("", std.text.from_utf8_lossy(raw_key))
+    }
+    let origin = std.text.from_utf8_lossy(raw_key[1..nul])
+    if nul + 2 > raw_key.len() {
+        return (origin, "")
+    }
+    let enc = raw_key[nul + 1]
+    let tail = raw_key[nul + 2..raw_key.len()]
+    if enc == 1u8 {
+        return (origin, std.text.from_utf8_lossy(tail))
+    }
+    if enc == 0u8 {
+        // UTF-16LE -> ASCII/UTF-8 lossy extraction of low bytes for printable key matching
+        let buf = std.bytes.Bytes.with_capacity(tail.len() / 2 + 1)
+        let i: u64 = 0
+        while i + 1 < tail.len() {
+            let lo = tail[i]
+            let hi = tail[i + 1]
+            if hi == 0u8 && lo >= 0x20u8 && lo < 0x7Fu8 {
+                buf.push_byte(lo)
+            }
+            i += 2
+        }
+        let dec = buf.to_str() catch { _ => "" }
+        return (origin, dec)
+    }
+    (origin, std.text.from_utf8_lossy(tail))
+}
+
+/// Match a LevelDB key name against known fingerprinting/telemetry local storage key families (vendor-neutral rule IDs).
+pub fn match_telemetry_storage_key(key: str) -> Option<str> {
+    if key.is_empty() { return .None }
+    let lo = std.text.ascii_lower_str(key)
+    if lo.contains("glistening_summit") { return .Some("localstorage-telemetry-experiment-flag") }
+    if lo.contains("umber_finch") || lo.contains("umberfinch") || lo.starts_with("umber_") || lo.contains(".umber") {
+        return .Some("localstorage-opaque-probe-trace")
+    }
+    if lo.starts_with("statsig_") || lo.contains("statsig_local_storage") {
+        return .Some("localstorage-analytics-sdk")
+    }
+    if lo == "ajs_anonymous_id" || lo == "ajs_user_id" || lo == "ajs_group_id" {
+        return .Some("localstorage-analytics-sdk")
+    }
+    if lo.starts_with("ph_") && lo.contains("posthog") {
+        return .Some("localstorage-analytics-sdk")
+    }
+    if lo.contains("__ssid") || lo.starts_with("sift_") || lo.contains("_sift_") {
+        return .Some("localstorage-fingerprint-id")
+    }
+    if lo.starts_with("amp_") && lo.len() >= 10 {
+        return .Some("localstorage-analytics-sdk")
+    }
+    if lo.starts_with("mp_") && lo.contains("mixpanel") {
+        return .Some("localstorage-analytics-sdk")
+    }
+    if lo.starts_with("_hp2_id") {
+        return .Some("localstorage-analytics-sdk")
+    }
+    if lo.starts_with("ld:") && lo.len() >= 8 {
+        return .Some("localstorage-feature-flags")
+    }
+    .None
+}
+
+priv fn read_sstable_block(data: [u8], offset: u64, size: u64) -> Option<Vec<u8>> {
+    if size == 0 || size > MAX_SNAPPY_OUT || data.len() < 5 {
+        return .None
+    }
+    let max_data = data.len() - 5
+    if size > max_data || offset > max_data - size {
+        return .None
+    }
+    let comp_type = data[offset + size]
+    let payload = data[offset..offset + size]
+    if comp_type == 0u8 {
+        return .Some(payload.to_vec())
+    }
+    if comp_type == 1u8 {
+        return snappy_decompress(payload, MAX_SNAPPY_OUT)
+    }
+    .None
+}
+
+priv fn scan_sstable_data_block(
+    block: [u8],
+    app: str,
+    abs_path: str,
+    disp_path: str,
+    mut hits: Vec<LevelDbHit>,
+) {
+    if block.len() < 4 { return }
+    let num_restarts = read_u32_le(block, block.len() - 4).to_u64()
+    let trailer_bytes = (num_restarts + 1) * 4
+    if trailer_bytes > block.len() { return }
+    let limit = block.len() - trailer_bytes
+
+    let prev_key = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let entries_seen: u64 = 0
+    while pos < limit && entries_seen < 100_000 {
+        let .Some(shared) = read_varint64(block, mut pos) else { break }
+        let .Some(non_shared) = read_varint64(block, mut pos) else { break }
+        let .Some(val_len) = read_varint64(block, mut pos) else { break }
+        let rem = limit - pos
+        if shared > prev_key.len() || non_shared > rem || val_len > rem - non_shared { break }
+
+        let cur_key = std.bytes.Bytes.with_capacity(shared + non_shared)
+        if shared > 0 {
+            cur_key.push_bytes(prev_key.view_of()[0..shared])
+        }
+        cur_key.push_bytes(block[pos..pos + non_shared])
+        pos += non_shared + val_len
+
+        // LevelDB internal key has an 8-byte trailer (low byte: 0 = deletion tombstone, 1 = live value)
+        let kb = cur_key.view_of()
+        if kb.len() > 8 {
+            let user_key = kb[0..kb.len() - 8]
+            let key_type = kb[kb.len() - 8]
+            let parsed = parse_ls_key(user_key)
+            if match_telemetry_storage_key(parsed.1) is .Some(fam) {
+                hits.push(LevelDbHit {
+                    app: app.clone(),
+                    family: fam,
+                    origin: bloodtest.util.sanitize_output(parsed.0, 80),
+                    key_sample: bloodtest.util.sanitize_output(parsed.1, 80),
+                    tombstoned: key_type == 0u8,
+                    abs_path: abs_path.clone(),
+                    disp_path: disp_path.clone(),
+                })
+            }
+        }
+
+        prev_key = move cur_key
+        entries_seen += 1
+    }
+}
+
+/// Pure-Blood read-only LevelDB SSTable (`*.ldb`) parser.
+pub fn scan_ldb_bytes(
+    data: [u8],
+    app: str,
+    abs_path: str,
+    disp_path: str,
+    mut hits: Vec<LevelDbHit>,
+) {
+    if data.len() < 48 { return }
+    let footer_off = data.len() - 48
+    if read_u64_le(data, data.len() - 8) != LEVELDB_TABLE_MAGIC { return }
+
+    // Footer: metaindex BlockHandle (2 varints), then index BlockHandle (2 varints)
+    let fpos = footer_off
+    let .Some(_) = read_varint64(data, mut fpos) else { return }
+    let .Some(_) = read_varint64(data, mut fpos) else { return }
+    let .Some(idx_off) = read_varint64(data, mut fpos) else { return }
+    let .Some(idx_sz) = read_varint64(data, mut fpos) else { return }
+
+    let .Some(idx_block) = read_sstable_block(data, idx_off, idx_sz) else { return }
+    let ib = idx_block.view_of()
+    if ib.len() < 4 { return }
+    let num_restarts = read_u32_le(ib, ib.len() - 4).to_u64()
+    let trailer = (num_restarts + 1) * 4
+    if trailer > ib.len() { return }
+    let ilim = ib.len() - trailer
+
+    let ipos: u64 = 0
+    let blocks_read: u64 = 0
+    while ipos < ilim && blocks_read < 4096 {
+        let .Some(_shared) = read_varint64(ib, mut ipos) else { break }
+        let .Some(non_shared) = read_varint64(ib, mut ipos) else { break }
+        let .Some(val_len) = read_varint64(ib, mut ipos) else { break }
+        let irem = ilim - ipos
+        if non_shared > irem || val_len > irem - non_shared { break }
+        let val_start = ipos + non_shared
+        let val_end = val_start + val_len
+        ipos = val_end
+
+        let hpos = val_start
+        let .Some(doff) = read_varint64(ib[0..val_end], mut hpos) else { continue }
+        let .Some(dsz) = read_varint64(ib[0..val_end], mut hpos) else { continue }
+        if read_sstable_block(data, doff, dsz) is .Some(dblock) {
+            scan_sstable_data_block(dblock.view_of(), app, abs_path, disp_path, mut hits)
+            blocks_read += 1
+        }
+    }
+}
+
+priv fn scan_wal_batch(
+    batch: [u8],
+    app: str,
+    abs_path: str,
+    disp_path: str,
+    mut hits: Vec<LevelDbHit>,
+) {
+    // WriteBatch header: 8-byte sequence + 4-byte record count
+    if batch.len() < 12 { return }
+    let count = read_u32_le(batch, 8).to_u64()
+    let pos: u64 = 12
+    let seen: u64 = 0
+    while pos < batch.len() && seen < count && seen < 50_000 {
+        let rec_type = batch[pos]
+        pos += 1
+        let .Some(klen) = read_varint64(batch, mut pos) else { break }
+        if klen > batch.len() - pos { break }
+        let kslice = batch[pos..pos + klen]
+        pos += klen
+
+        if rec_type == 1u8 {
+            // Put(key, val)
+            let .Some(vlen) = read_varint64(batch, mut pos) else { break }
+            if vlen > batch.len() - pos { break }
+            pos += vlen
+        } else if rec_type != 0u8 {
+            break
+        }
+
+        let parsed = parse_ls_key(kslice)
+        if match_telemetry_storage_key(parsed.1) is .Some(fam) {
+            hits.push(LevelDbHit {
+                app: app.clone(),
+                family: fam,
+                origin: bloodtest.util.sanitize_output(parsed.0, 80),
+                key_sample: bloodtest.util.sanitize_output(parsed.1, 80),
+                tombstoned: rec_type == 0u8,
+                abs_path: abs_path.clone(),
+                disp_path: disp_path.clone(),
+            })
+        }
+        seen += 1
+    }
+}
+
+/// Pure-Blood read-only LevelDB 32 KiB WAL (`*.log`) parser (handles FULL/FIRST/MIDDLE/LAST fragments).
+pub fn scan_wal_bytes(
+    data: [u8],
+    app: str,
+    abs_path: str,
+    disp_path: str,
+    mut hits: Vec<LevelDbHit>,
+) {
+    let frag = std.bytes.Bytes.new()
+    let in_frag = false
+    let block_start: u64 = 0
+    while block_start < data.len() {
+        let block_end = if block_start + WAL_BLOCK_SIZE < data.len() { block_start + WAL_BLOCK_SIZE } else { data.len() }
+        let pos = block_start
+        while pos + 7 <= block_end {
+            let rec_len = data[pos + 4].to_u64() | (data[pos + 5].to_u64() << 8u64)
+            let rec_type = data[pos + 6]
+            if rec_type == 0u8 && rec_len == 0 {
+                // Zero-padded tail of 32 KiB block
+                break
+            }
+            if rec_len > block_end - pos - 7 { break }
+            let payload = data[pos + 7..pos + 7 + rec_len]
+            pos += 7 + rec_len
+
+            if rec_type == 1u8 {
+                // FULL record
+                frag.clear()
+                in_frag = false
+                scan_wal_batch(payload, app, abs_path, disp_path, mut hits)
+            } else if rec_type == 2u8 {
+                // FIRST fragment
+                frag.clear()
+                if payload.len() <= MAX_SNAPPY_OUT {
+                    frag.push_bytes(payload)
+                    in_frag = true
+                }
+            } else if rec_type == 3u8 {
+                // MIDDLE fragment
+                if in_frag && frag.len() + payload.len() <= MAX_SNAPPY_OUT {
+                    frag.push_bytes(payload)
+                } else {
+                    in_frag = false
+                    frag.clear()
+                }
+            } else if rec_type == 4u8 {
+                // LAST fragment
+                if in_frag && frag.len() + payload.len() <= MAX_SNAPPY_OUT {
+                    frag.push_bytes(payload)
+                    scan_wal_batch(frag.view_of(), app, abs_path, disp_path, mut hits)
+                }
+                in_frag = false
+                frag.clear()
+            } else {
+                break
+            }
+        }
+        block_start += WAL_BLOCK_SIZE
+    }
+}
+
+/// Run Pillar 1b: Strictly `O_RDONLY` Chromium Local Storage LevelDB Scanner (NEVER touches LOCK!).
+pub fn run_desktop_leveldb_scan(cfg: bloodtest.model.ScanConfig) -> LevelDbResult needs { std.sys.Fs } {
+    if !cfg.include_desktop {
+        return LevelDbResult {
+            findings: [],
+            evidence: [],
+            files_scanned: 0,
+            bytes_scanned: 0,
+            permission_denied: 0,
+        }
+    }
+
+    let root_home = match cfg.custom_root {
+        .Some(r) => bloodtest.util.trim_trailing_slashes(r),
+        .None => bloodtest.util.trim_trailing_slashes(cfg.home_dir),
+    }
+
+    let desktop_apps = [
+        "Claude",
+        "Cursor",
+        "Windsurf",
+        "Code",
+        "Notion",
+        "Slack",
+        "Discord",
+        "Perplexity",
+        "Obsidian",
+        "Linear",
+        "Antigravity",
+        "ChatGPT",
+        "Codex",
+    ]
+    let bases = ["Library/Application Support", ".config"]
+
+    let raw_hits: Vec<LevelDbHit> = []
+    let files_scanned: u64 = 0
+    let bytes_scanned: u64 = 0
+    let denied: u64 = 0
+
+    for base in bases {
+        let base_dir = std.path.join(root_home, base)
+        if !(std.sys.Fs.exists(base_dir) catch { _ => false }) { continue }
+        for app in desktop_apps {
+            let ldb_dir = std.path.join(std.path.join(base_dir, app), "Local Storage/leveldb")
+            let entries = std.sys.Fs.list(ldb_dir) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == .Denied { denied += 1 }
+                    continue
+                },
+            }
+            for e in entries {
+                // Strictly O_RDONLY on *.ldb and *.log ONLY; NEVER open LOCK/CURRENT/MANIFEST
+                if !e.name.ends_with(".ldb") && !e.name.ends_with(".log") { continue }
+                let full = std.path.join(ldb_dir, e.name)
+                let .Some(raw) = bloodtest.util.read_regular_file_bounded(full, 16_777_216u64, mut denied) else { continue }
+                files_scanned += 1
+                bytes_scanned += raw.len()
+                let disp = bloodtest.util.display_path(full, root_home)
+                if e.name.ends_with(".ldb") {
+                    scan_ldb_bytes(raw.view_of(), app, full, disp, mut raw_hits)
+                } else {
+                    scan_wal_bytes(raw.view_of(), app, full, disp, mut raw_hits)
+                }
+            }
+        }
+    }
+
+    // Aggregate cleanly by (app, family) and emit strictly PRESENT_OR_DORMANT findings (zero FUD!)
+    let group_idx: Map<str, u64> = Map.new()
+    let findings: Vec<bloodtest.model.Finding> = []
+    let evidence: Vec<bloodtest.model.EvidenceArtifact> = []
+    let seen_ev: Set<str> = Set.new()
+
+    for h in raw_hits {
+        if seen_ev.insert(h.abs_path.clone()) {
+            evidence.push(bloodtest.model.EvidenceArtifact {
+                app: h.app.clone(),
+                kind: "leveldb",
+                abs_path: h.abs_path.clone(),
+            })
+        }
+        let gkey = "${h.app}|${h.family}"
+        match group_idx.lookup(gkey) {
+            .Some(idx) => {
+                findings[idx].occurrences += 1
+            },
+            .None => {
+                let idx = findings.len()
+                group_idx.insert(move gkey, idx)
+                let state_note = if h.tombstoned { "tombstoned/deleted" } else { "stored" }
+                let sev = if h.family == "localstorage-opaque-probe-trace" || h.family == "localstorage-telemetry-experiment-flag" {
+                    bloodtest.model.Severity.Medium
+                } else {
+                    bloodtest.model.Severity.Low
+                }
+                let origin_note = if h.origin.is_empty() { "" } else { " under origin ${h.origin}" }
+                let fp = bloodtest.util.fingerprint_for(h.family, h.app, h.key_sample)
+                findings.push(bloodtest.model.Finding {
+                    rule_id: h.family.clone(),
+                    pillar: "desktop_forensics",
+                    title: "Desktop app Local Storage contains telemetry or fingerprinting key trace",
+                    severity: sev.as_str(),
+                    evidence_tier: "PRESENT_OR_DORMANT",
+                    standards: ["ePrivacy:Art5(3)", "GDPR:Art15"],
+                    file: h.disp_path.clone(),
+                    line: 0,
+                    detail: "App '${h.app}' Local Storage LevelDB holds $state_note key '${h.key_sample}'$origin_note (dormant local storage artifact; does not prove transmission on its own).",
+                    redacted_match: "${h.app}: ${h.key_sample} ($state_note)",
+                    fingerprint: fp,
+                    occurrences: 1,
+                    remediation: "Review app privacy/telemetry settings; clear Local Storage or export evidence with --export-evidence before updating.",
+                })
+            },
+        }
+    }
+
+    LevelDbResult {
+        findings,
+        evidence,
+        files_scanned,
+        bytes_scanned,
+        permission_denied: denied,
+    }
+}

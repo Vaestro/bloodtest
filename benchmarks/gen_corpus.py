@@ -15,6 +15,7 @@ import base64
 import json
 import os
 import shutil
+import struct
 import zlib
 
 BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -197,11 +198,93 @@ def generate_corpus(out_dir: str, transcript_mb: int) -> dict:
             total_written += written
             file_idx += 1
 
+    # 5. Pillar 1 Synthetic Desktop Cache (200 entries) + LevelDB (.ldb) + Electron app.asar
+    cdir = os.path.join(out_dir, "Library", "Application Support", "Cursor", "Cache", "Cache_Data")
+    ldir = os.path.join(out_dir, "Library", "Application Support", "Cursor", "Local Storage", "leveldb")
+    rdir = os.path.join(out_dir, "Applications", "Cursor.app", "Contents", "Resources")
+    os.makedirs(cdir, exist_ok=True)
+    os.makedirs(ldir, exist_ok=True)
+    os.makedirs(rdir, exist_ok=True)
+
+    def build_cache_entry(key: str, resp_unix: int) -> bytes:
+        kb = key.encode("utf-8")
+        hdrs = b"HTTP/1.1 200 OK\x00content-type: image/gif\x00\x00"
+        us = resp_unix * 1_000_000 + 11_644_473_600_000_000
+        s0 = struct.pack("<IIIqqqI", 32 + len(hdrs), 0x80000003, 0, us, us, us, len(hdrs)) + hdrs
+        return (
+            struct.pack("<QIIII", 0xFCFB6D1BA7725C30, 5, len(kb), 0, 0)
+            + kb
+            + b"GIF89a\x01\x00\x01\x00"
+            + s0
+            + (b"\xAA" * 32)
+            + struct.pack("<QIIII", 0xF4FA6F45970D41D8, 3, 0, len(s0), 0)
+        )
+
+    q_40 = "&".join(f"p{k}=v{k}" for k in range(40))
+    for i in range(200):
+        fname = f"{i:016x}_0"
+        if i < 12:
+            url = f"1/0/https://s-cdn.example-telemetry.invalid/images/px{i:02d}.gif?ui=11111111-2222-3333-4444-555555555555&t=Synthetic+Benchmark+Doc+{i}&{q_40}"
+        else:
+            url = f"1/0/https://assets.vendor.invalid/static/chunk-{i}.js"
+        with open(os.path.join(cdir, fname), "wb") as f:
+            f.write(build_cache_entry(url, 1766000000 + i * 3600))
+
+    # Synthetic LevelDB .ldb with dormant telemetry key
+    def encode_varint(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    ikey = b"_https://app.invalid\x00\x01cai_glistening_summit.next\x01\x00\x00\x00\x00\x00\x00\x00"
+    dblock = encode_varint(0) + encode_varint(len(ikey)) + encode_varint(4) + ikey + b"true" + struct.pack("<II", 0, 1)
+    sst = bytearray(dblock + b"\x00" + struct.pack("<I", 0))
+    handle = encode_varint(0) + encode_varint(len(dblock))
+    iblock = encode_varint(0) + encode_varint(1) + encode_varint(len(handle)) + b"z" + handle + struct.pack("<II", 0, 1)
+    idx_off = len(sst)
+    sst.extend(iblock + b"\x00" + struct.pack("<I", 0))
+    footer = bytearray(encode_varint(0) + encode_varint(0) + encode_varint(idx_off) + encode_varint(len(iblock)))
+    while len(footer) < 40:
+        footer.append(0)
+    footer.extend(struct.pack("<Q", 0xDB4775248B80FB57))
+    sst.extend(footer)
+    with open(os.path.join(ldir, "000010.ldb"), "wb") as f:
+        f.write(sst)
+
+    # Synthetic Electron app.asar with benign PNG + JS + high-entropy 32 KiB .bin blob
+    png = b"\x89PNG\r\n\x1a\n" + bytes((i * 37) % 256 for i in range(5000))
+    js = b"console.log('ok');\n"
+    state = 0x123456789ABCDEF1
+    blob = bytearray(32768)
+    for i in range(32768):
+        state = (state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+        blob[i] = (state >> 32) & 0xFF
+    jhdr = json.dumps({
+        "files": {
+            "icon.png": {"size": len(png), "offset": "0"},
+            "main.js": {"size": len(js), "offset": str(len(png))},
+            "opaque_blob.bin": {"size": len(blob), "offset": str(len(png) + len(js))},
+        }
+    }).encode("utf-8")
+    pad = (4 - (len(jhdr) % 4)) % 4
+    hobj = 4 + len(jhdr) + pad
+    hsz = 4 + hobj
+    with open(os.path.join(rdir, "app.asar"), "wb") as f:
+        f.write(struct.pack("<IIII", 4, hsz, hobj, len(jhdr)) + jhdr + (b"\x00" * pad) + png + js + blob)
+
     return {
         "out_dir": out_dir,
         "transcript_bytes": total_written,
         "transcript_files": total_files,
-        "seeded_unique_transcript_secrets": 9,  # 2 gh + 1 aws + 1 ai + 1 stripe + 1 slack + 1 db + 1 pem + 1 jwt service_role
+        "desktop_cache_entries": 200,
+        "seeded_unique_transcript_secrets": 9,
     }
 
 

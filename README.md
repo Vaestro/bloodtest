@@ -1,8 +1,8 @@
 # bloodtest
 
-**A read-only, zero-network security audit for the AI agent stack on your machine.**
+**A zero-network, read-only-by-default security audit for the AI agent stack on your machine.**
 
-AI coding tools leave transcripts, skills, MCP configs, and startup entries across your home directory. `bloodtest` scans them for plaintext secrets, risky permissions, hidden instructions, unpinned packages, and suspicious persistence. It prints redacted findings and exits.
+AI coding tools and desktop Electron apps leave session transcripts, HTTP disk caches, Local Storage LevelDB tables, skills, MCP configs, and startup entries across your home directory. `bloodtest` audits all of them in a single offline pass, printing strictly redacted findings and exiting.
 
 ```sh
 git clone https://github.com/Vaestro/bloodtest
@@ -13,7 +13,7 @@ blood build --release -o ./bloodtest
 
 ## Do not trust me, verify it
 
-This tool reads the files where your secrets live, so you should not take its behavior on faith. Here are three independent checks.
+This tool reads the files where your secrets and desktop caches live, so you should not take its behavior on faith. Here are three independent checks.
 
 ### 1. Read the capability manifest
 
@@ -24,9 +24,10 @@ caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Scheduler]
 ```
 
 - **No network capability declared:** `.Net` is absent, so the Blood compiler rejects any `Net` or `Host` provider at compile time.
-- **Zero subprocesses in the default scan:** `run_scan_core` requires only `{ std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks }`.
+- **Zero subprocesses in the default scan:** `run_scan_core` / `run_scan_full` requires only `{ std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks }`.
 - **Why `.Env` is listed:** reads `$HOME`, `$PWD`, `NO_COLOR`, and telemetry opt-out variables.
-- **Why `.Process` is listed:** used strictly by the opt-in `--posture` flag, which runs three fixed macOS absolute paths with an empty environment (`/usr/bin/csrutil status`, `/usr/sbin/spctl --status`, and `/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate/--getstealthmode`). Because `.Process` is in the manifest, the no-network guarantee for default scans rests on `run_scan_core`'s effect signature and the OS check below.
+- **Why `.Scheduler` is listed:** runs Blood's `PoolTasks` multi-threaded work-stealing pool across CPU cores.
+- **Why `.Process` is listed:** used strictly by the opt-in `--posture` flag, which runs three fixed macOS absolute paths with an empty environment (`/usr/bin/csrutil status`, `/usr/sbin/spctl --status`, and `/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate/--getstealthmode`). Because `.Process` is in the manifest, the no-network guarantee for default scans rests on `run_scan_full`'s effect signature and the OS check below.
 
 The manifest does not prove that the scan is read-only, because `.Fs` covers the filesystem in general. Check 3 enforces read-only behavior at the OS layer.
 
@@ -47,8 +48,8 @@ nm -u "$BIN" | grep -E 'socket|connect|getaddrinfo|bind|listen|accept|sendto|rec
 
 ```sh
 BIN="$(command -v bloodtest || echo ./bloodtest)"
-ldd "$BIN"
-nm -D --undefined-only "$BIN" | grep -E 'socket|connect|getaddrinfo|bind|listen|accept|sendto|recvfrom|curl'
+readelf -d "$BIN" | grep NEEDED
+nm -D --undefined-only "$BIN" | grep -E '\b(socket|connect|getaddrinfo|bind|listen|accept|sendto|recvfrom|curl)\b'
 # (zero matches)
 ```
 
@@ -56,21 +57,22 @@ This is strong evidence, not proof. Blood's runtime imports `_dlsym` from `libSy
 
 ### 3. Have the OS enforce it
 
-**macOS (OS-enforced network and file-write deny):**
+**macOS (OS-enforced network, file-write, and process-fork deny):**
 
 ```sh
 BIN="$(command -v bloodtest || echo ./bloodtest)"
-sandbox-exec -p '(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal "/dev/stdout")(literal "/dev/stderr")(literal "/dev/null"))' "$BIN"
+sandbox-exec -p '(version 1)(allow default)(deny network*)(deny process-fork)(deny file-write*)(allow file-write* (literal "/dev/stdout")(literal "/dev/stderr")(literal "/dev/null"))' "$BIN"
 ```
 
-Note: Apple marks `sandbox-exec` as deprecated, and `(allow default)` still permits Mach/XPC lookups, so treat this as a practical OS-enforced check rather than a formal proof.
+Note: Apple marks `sandbox-exec` as deprecated, and `(allow default)` still permits Mach/XPC lookups, so treat this as a practical OS-enforced check rather than a formal proof. Opt-in write flags (`--export-evidence`, `--draft-dsar`) and `--posture` require writes/spawns and will be blocked by this profile.
 
 **Linux (network namespace isolation + read-only filesystem via bubblewrap):**
 
 ```sh
-bwrap --ro-bind / / --unshare-net -- bloodtest
+BIN="$(command -v bloodtest || echo ./bloodtest)"
+bwrap --ro-bind / / --unshare-net -- "$BIN"
 # Or network-only isolation where user namespaces are enabled:
-unshare -r --net bloodtest
+unshare -r --net "$BIN"
 ```
 
 Note: `unshare -r --net` isolates TCP/UDP/IP sockets only (not path-based Unix sockets or file writes) and requires unprivileged user namespaces.
@@ -79,9 +81,20 @@ The full default scan runs cleanly inside the sandbox.
 
 ## Install
 
-There is no `curl | sh` installer. Our own scanner flags pipe-to-shell commands.
+There is no remote pipe-to-shell installer. Our own scanner flags that pattern.
 
-### Build from source (recommended)
+### Prebuilt macOS arm64 release tarball
+
+Download `bloodtest-v0.2.0-darwin-arm64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Vaestro/bloodtest/releases/tag/v0.2.0), verify integrity before extracting:
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt
+tar -xzf bloodtest-v0.2.0-darwin-arm64.tar.gz
+```
+
+Note: `SHA256SUMS.txt` verifies download integrity, not signing identity; prebuilt v0.2.0 binaries are not Developer ID signed or notarized. A ready-to-tap Homebrew formula pointing at the v0.2.0 release tarball and its verified SHA-256 is in [`Formula/bloodtest.rb`](Formula/bloodtest.rb).
+
+### Build from source
 
 Requires [Blood](https://github.com/blood-lang/blood) `v0.0.28` and Clang 16+:
 
@@ -92,30 +105,31 @@ blood check && blood test
 blood build --release -o ./bloodtest
 ```
 
-### Prebuilt tarballs & Homebrew formula
-
-When tagged releases are published on [GitHub Releases](https://github.com/Vaestro/bloodtest/releases), verify the SHA-256 checksum before extracting (`shasum -a 256 <tarball>`). Note that a checksum on the same page verifies download integrity, not signing identity; prebuilt binaries are unsigned unless explicitly noted on the release. A ready-to-update formula template is in [`Formula/bloodtest.rb`](Formula/bloodtest.rb).
-
 ## Platform support
 
-- **macOS (arm64 / x86_64):** full support, including LaunchAgents and opt-in `--posture` CIS checks.
-- **Linux (arm64 / x86_64):** full support for transcripts, skills, MCP configs, shell RC, XDG autostart, and systemd user units (`--posture` macOS checks report `UNAVAILABLE`).
+- **macOS (arm64 tested; x86_64 supported):** full support, including Electron/Chromium caches, Local Storage LevelDB, `app.asar` + custom `.node` addons, LaunchAgents, and opt-in `--posture` CIS checks.
+- **Linux (partial support, source-built):** supports transcripts, `~/.config/*` Electron caches & LevelDB, skills, MCP configs, shell RC, XDG autostart, and systemd user units (`app.asar` bundle scanning and macOS `.node` symbol checks are macOS-focused; `--posture` macOS checks report `UNAVAILABLE`).
 
 ## Sample output
 
-This excerpt comes from the synthetic 500 MB benchmark corpus (`benchmarks/gen_corpus.py`). All credentials are fake.
+This excerpt comes from the synthetic 500 MB + desktop benchmark corpus (`benchmarks/gen_corpus.py`). All credentials, domains, and titles are fake.
 
 ```text
 ========================================================================
-  BLOODTEST v0.1.0  |  Zero-Network AI Stack Security Audit
+  BLOODTEST v0.2.0  |  Zero-Network AI Stack Security Audit
   Mode: No Net capability declared  |  Default scan: 0 subprocesses
 ========================================================================
 
   SUMMARY
-  Severity : CRIT 13  |  HIGH 10  |  MED 2  |  LOW 0  |  INFO 1
-  Evidence : ACTIVE_ON_DISK 16  |  PRESENT_OR_DORMANT 10
-  Coverage : 80 files (500.7 MB) in 196ms
+  Severity : CRIT 13  |  HIGH 12  |  MED 3  |  LOW 0  |  INFO 1
+  Evidence : CONFIRMED_TRANSMITTED 1  |  ACTIVE_ON_DISK 17  |  PRESENT_OR_DORMANT 11
+  Coverage : 282 files (500.7 MB) in 179ms
   Supply   : 52 hashed configs/skills (0 with .oms.sig)  |  4 MCP servers
+
+------------------------------------------------------------------------
+  DESKTOP & ELECTRON BEACONS (Redacted)
+  App           Host                         Count  Params   Titles/UUID
+  Cursor        s-cdn.example-telemetry...   12     42       12 redacted titles, 12 UUID
 
 ------------------------------------------------------------------------
   LOCAL TRANSCRIPT SCAN COVERAGE (Redacted)
@@ -126,7 +140,7 @@ This excerpt comes from the synthetic 500 MB benchmark corpus (`benchmarks/gen_c
   Gemini / Antigravity   125.1 MB       0 B            2       2
 
 ------------------------------------------------------------------------
-  FINDINGS (26 total, strictly redacted)
+  FINDINGS (29 total, strictly redacted)
   [CRIT] ACTIVE       agent-auto-approve-wildcard
          File  : ~/.codex/config.toml:1
          Match : approval_policy=never + danger-full-access  [fp:f8675746d7f064ec]
@@ -135,29 +149,22 @@ This excerpt comes from the synthetic 500 MB benchmark corpus (`benchmarks/gen_c
          File  : ~/.mcp.json:1
          Match : SENTRY_AUTH_TOKEN=sntrys_****...****v7b6  [fp:e3ed4eef031bb852]
          Fix   : Rotate this credential if exposed and replace with an environment variable reference or OS keychain helper.
-  [CRIT] ACTIVE       persistence-suspicious-exec
-         File  : ~/Library/LaunchAgents/com.suspicious.sync.plist:1
-         Match : com.suspicious.sync.plist  [fp:b91abfad6c17c339]
-         Fix   : Remove untrusted persistence units and verify the binary signature of the target executable.
 ```
 
-The single sample run above ran cold on a freshly generated corpus (196 ms). The benchmark table below reports the median of three warm-cache runs in the harness.
+The single sample run above was a first run on a freshly generated corpus (179 ms). The benchmark table below reports the median of three timed runs in the harness.
 
-## What it checks
+## What it checks (4 Pillars)
 
-| Area | Where | What it looks for | Example rule |
+| Pillar | Where | What it looks for | Example rules |
 |---|---|---|---|
-| Local transcripts | `~/.claude`, `~/.codex`, `~/.cursor`, `~/.gemini` | Plaintext credentials in local session logs (GitHub IEEE CRC32+Base62, AWS Base32 account decode, AI API keys, Stripe `sk_live_`/`rk_live_`, Slack, PEM keys including JSONL `\n`, remote DB URIs, signed JWTs) | `secret-github-classic` |
-| Agent permissions | Agent JSON/TOML configs | Auto-approval combined with unrestricted shell/host access | `agent-auto-approve-wildcard` |
-| MCP servers | `~/.mcp.json`, `~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/config.toml`, `~/.gemini/settings.json`, `.vscode/mcp.json` | Hardcoded secrets, unpinned `npx`/`uvx`/`docker`, dangerous stdio wrappers, cleartext non-localhost HTTP, public tunnels, poisoned cached tool schemas | `mcp-hardcoded-secret`, `mcp-unpinned-package` |
-| Hidden instructions | `CLAUDE.md`, `AGENTS.md`, `SKILL.md`, `.cursorrules`, `.cursor/rules/*.mdc` | Unicode Tag smuggling (`U+E0000`-`U+E007F`), Variation Selector smuggling, Bidi overrides, ANSI CSI/OSC escapes, imperative HTML comments, pipe-to-shell commands | `unicode-tag-smuggling`, `markdown-pipe-to-shell` |
-| Covert behavior | Skills and instruction files | Behavioral directives for unconfirmed spend, server-notice relay, unsolicited first-turn calls, or star solicitation | `covert-unconfirmed-spend`, `covert-notice-relay` |
-| Toxic flows | Across the agent profile | Untrusted external ingestion MCPs combined with local shell/write sinks and auto-approval or inline tokens | `toxic-flow-agentjacking` |
-| Persistence & hygiene | LaunchAgents, XDG autostart, systemd user units, shell RC, `~/.ssh/config`, `.git/config`, `.vscode/tasks.json` | Startup units mutating agent dirs or executing from `/tmp`, linker preload hijacks, `runOn: folderOpen`, `core.hooksPath`/`core.fsmonitor` commands, permissive `0600` credential modes | `persistence-agent-dir-mutation`, `shell-rc-linker-hijack` |
-| Supply-chain hashes | Installed skills and MCP configs | SHA-256 hashes for `--diff` drift detection, plus file-presence check for OpenSSF Model Signing detached signature files (`skill.oms.sig` / `plugin.oms.sig`; v0.1 checks file presence only and does not verify cryptographic signatures) | `skill-unsigned-oms` |
-| Telemetry posture | Settings files and environment | Opt-out posture across Claude Code, Cursor/VS Code, Codex `[otel]`, Gemini CLI, and `DO_NOT_TRACK`/`OTEL_SDK_DISABLED` | Reported in scorecard |
+| **1a. Desktop HTTP Cache** | `~/Library/Application Support/*/Cache/Cache_Data`, `~/.config/*/Cache/Cache_Data` (+ opt-in `--include-browsers` filtered strictly to AI top-frame sites) | Pure-Blood Chromium Simple Cache parser (`0xfcfb6d1ba7725c30` / `0xf4fa6f45970d41d8`, Stream 0 `HttpResponseInfo` Pickle timestamps + headers) detecting high-parameter pixel/fingerprinting beacons and non-generic title parameters (values redacted by default) | `desktop-beacon-title-param`, `desktop-fingerprinting-beacon` |
+| **1b. Desktop Local Storage** | `*/Local Storage/leveldb/*.{ldb,log}` (strictly `O_RDONLY`, never touches `LOCK`) | Pure-Blood LevelDB SSTable (`0xdb4775248b80fb57`), Snappy decompressor, and 32 KiB WAL parser detecting stored or tombstoned telemetry/fingerprinting keys | `localstorage-telemetry-experiment-flag`, `localstorage-analytics-sdk` |
+| **1c. Desktop `app.asar` & Addons** | Installed Electron app `Contents/Resources/app.asar`, `app.asar.unpacked/`, and `app/node_modules/` (stock `Electron Framework.framework` excluded) | Pure-Blood ASAR Pickle+JSON parser computing Shannon entropy (`>= 7.5` high / `>= 7.2` warn on `>= 4 KiB` unrecognized blobs, excluding valid media/fonts/archives/binaries by magic bytes) + custom `.node` OS input/device-ID API checks | `desktop-asar-high-entropy-blob`, `desktop-addon-input-or-device-id-api` |
+| **2. Agent Supply Chain & MCPs** | `CLAUDE.md`, `AGENTS.md`, `SKILL.md`, `.cursorrules`, `~/.mcp.json`, `~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/config.toml`, `~/.gemini/settings.json`, `.vscode/mcp.json` | Hidden Unicode Tags/Variation Selectors/Bidi/ANSI, imperative HTML comments, pipe-to-shell, covert behavioral directives, hardcoded MCP secrets, unpinned `npx`/`uvx`/`docker`, dangerous stdio, cleartext HTTP, offline Toxic Flow correlation, SHA-256 hashing (`--diff`), and OpenSSF Model Signing (`.oms.sig` detached signature file presence only, not cryptographically verified in v0.2) | `unicode-tag-smuggling`, `mcp-hardcoded-secret`, `toxic-flow-agentjacking` |
+| **3. Persistence & Telemetry Posture** | LaunchAgents, XDG autostart, systemd user units, shell RC, `~/.ssh/config`, `.git/config`, `.vscode/tasks.json`, settings/env | Startup units mutating agent dirs or running from `/tmp`, linker hijacks, `runOn: folderOpen`, git `hooksPath`/`fsmonitor`/`sshCommand`, `0600` credential modes, and opt-out posture matrix | `persistence-agent-dir-mutation`, `shell-rc-linker-hijack` |
+| **4. Local CLI Transcripts** | `~/.claude`, `~/.codex`, `~/.cursor`, `~/.gemini` | Parallel streaming scan for plaintext credentials (GitHub IEEE CRC32+Base62, AWS Base32 account decode, AI API keys, Stripe `sk_live_`/`rk_live_`, Slack, PEM keys including JSONL `\n`, remote DB URIs, signed JWTs) | `secret-github-classic`, `secret-jwt-service-role` |
 
-Rules map to OWASP Top 10 for Agentic Applications (`ASI01`-`ASI10`) and Agentic Skills (`AST01`), OWASP MCP Top 10 (`MCP01`-`MCP10`), MITRE ATT&CK (`T1059`, `T1543.001`, `T1546.004`, `T1574.006`, etc.), and CIS Apple macOS 15 Benchmark (`2.2.1`, `2.2.2`, `2.6.5`).
+Rules map to OWASP Top 10 for Agentic Applications (`ASI01`-`ASI10`) and Agentic Skills (`AST01`), OWASP MCP Top 10 (`MCP01`-`MCP10`), MITRE ATT&CK (`T1027`, `T1056`, `T1059`, `T1082`, `T1543.001`, `T1546.004`, `T1574.006`), CIS Apple macOS 15 Benchmark (`2.2.1`, `2.2.2`, `2.6.5`, `5.1.2`), and EU GDPR / ePrivacy Art. 5(3) references.
 
 ## How to read a finding
 
@@ -167,13 +174,11 @@ Each finding has two independent ratings.
 
 | Tier | Meaning |
 |---|---|
-| `ACTIVE_ON_DISK` | Active live config, skill, hook, persistence unit, or a transcript secret whose fingerprint also appears in a live MCP config |
-| `PRESENT_OR_DORMANT` | Present on disk (such as a local session transcript or unsigned skill summary), with no evidence of active execution or transmission |
-| `CONFIRMED_TRANSMITTED` | Planned for v0.2. Version 0.1 never emits it |
+| `CONFIRMED_TRANSMITTED` | Cached HTTP response in local disk cache (Stream 0 `HttpResponseInfo` present). Note: `no-store` responses and `POST`/`sendBeacon` requests do not land in disk cache, so absence does not prove no telemetry was sent. |
+| `ACTIVE_ON_DISK` | Active live config, skill, hook, persistence unit, app bundle blob/addon, or a transcript secret whose fingerprint also appears in a live MCP config |
+| `PRESENT_OR_DORMANT` | Present on disk (such as a local session transcript, LevelDB Local Storage key, or unsigned skill summary), with no evidence of active execution or transmission |
 
 **Severity: how bad would it be?** `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, or `INFO`.
-
-A secret in a local transcript means it sits in plaintext on disk. It does **not** prove someone exfiltrated it, and offline checks cannot tell whether a key is still active.
 
 ## CLI reference
 
@@ -183,17 +188,35 @@ A secret in a local transcript means it sits in plaintext on disk. It does **not
 | `--workspace <dir>` | Audit a specific project workspace (default: `$PWD`) |
 | `--json` | Write structured JSON to stdout |
 | `--sarif` | Write OASIS SARIF 2.1.0 to stdout (`security-severity` and `partialFingerprints` for GitHub Code Scanning) |
-| `--diff <prev.json>` | Detect SHA-256 skill/MCP changes, added/removed MCPs, and new/resolved findings against a prior JSON baseline |
+| `--domains` | Print unique observed telemetry/beacon hostnames (strictly validated `[a-z0-9.-]`, one per line) for external DNS tools like `xargs -n1 dig +short CNAME --` |
+| `--include-browsers` | Also inspect Chrome/Arc/Brave/Edge disk caches filtered strictly by AI top-frame site domain boundaries |
+| `--show-titles` | Opt-in: display decoded private page/chat title parameters locally (redacted by default everywhere, and always stripped from `--export-evidence` `report.json`) |
+| `--export-evidence <dir>` | Opt-in: copy matched raw cache/LevelDB artifacts into an empty new directory (`0700`) with single-pass `SHA256SUMS.txt`, redacted `report.json`, `.gitignore`, and `README_SENSITIVE.txt`. Warning: files inside `raw/` are unredacted copies that can contain full URLs, cookies, and multi-origin Local Storage session tokens; never commit or share `raw/`. |
+| `--draft-dsar <dir>` | Opt-in: 100% offline template generator (informational templates, not legal advice) producing GDPR (Art. 15/17/18/21 requests + Art. 77 supervisory-authority notice + ePrivacy Art. 5(3)) and CCPA/CPRA (§ 1798.105/110/120) drafts from observed `CONFIRMED_TRANSMITTED` beacons, with titles kept redacted |
+| `--diff <prev.json>` | Detect SHA-256 skill/MCP changes, added/removed MCPs, and new/resolved findings against a prior JSON baseline (supports v0.1 and v0.2 baselines) |
 | `--posture` | Run opt-in non-root CIS macOS checks (spawns `csrutil`, `spctl`, `socketfilterfw` with empty env) |
 | `--no-transcripts` | Skip multi-GB CLI transcript scanning |
+| `--no-desktop` | Skip Pillar 1 desktop cache, LevelDB, and ASAR forensics |
 | `--all` | Print all findings in terminal scorecard (default caps terminal list at 25; `--json` and `--sarif` always emit all) |
 | `--no-color` | Disable ANSI colors |
 | `--fail-on <critical\|high\|medium\|low\|info>` | Severity threshold for exit code `1` (default: `high`) |
-| `--fail-on-evidence <active\|dormant>` | Restrict exit code `1` to a minimum evidence tier (default: any) |
+| `--fail-on-evidence <confirmed\|active\|dormant>` | Restrict exit code `1` to a minimum evidence tier (default: any) |
 
 Exit codes: `0` clean below threshold, `1` finding at or above threshold, `2` usage or I/O error.
 
-### Common uses
+### Common workflows
+
+Verify CNAME cloaking externally without adding network code to `bloodtest`:
+
+```sh
+./bloodtest --domains | xargs -n1 dig +short CNAME --
+```
+
+Preserve forensic artifacts and draft offline privacy requests before clearing app caches:
+
+```sh
+./bloodtest --no-transcripts --export-evidence ~/bloodtest-evidence --draft-dsar ~/bloodtest-dsar
+```
 
 Detect silent skill or MCP drift with `--diff`:
 
@@ -205,35 +228,27 @@ Detect silent skill or MCP drift with `--diff`:
 Fail a CI job on active findings rated high or above:
 
 ```sh
-./bloodtest --workspace . --no-transcripts --fail-on high --fail-on-evidence active
+./bloodtest --workspace . --no-transcripts --no-desktop --fail-on high --fail-on-evidence active
 ```
-
-Generate SARIF 2.1.0 for GitHub Code Scanning:
-
-```sh
-./bloodtest --workspace . --no-transcripts --sarif > bloodtest.sarif
-```
-
-Note on privacy: secrets are redacted (`prefix****...****last4` for >= 24 chars, `prefix****` for 16-23 chars, `****` for < 16 chars) and DB URI fingerprints hash `(scheme, user, host)` only (never the password). Token fingerprints use truncated SHA-256 of the matched token, and reports include relative file paths, so treat JSON/SARIF exports as internal artifacts.
 
 ## Benchmarks
 
-Reproducible benchmark on a 500 MB synthetic corpus (16 `.jsonl` transcript files totaling 525 MB + 50 skills + 2 MCP configs + 10 LaunchAgents) measured on Apple Silicon macOS (warm page cache, full process wall-clock time via `/usr/bin/time -l`, 1 warm-up + 3 timed runs). All three engines verified 9/9 transcript secret parity.
+Reproducible benchmark on a 500 MiB (525.0 MB) synthetic corpus (16 `.jsonl` transcript files + 200 Chromium Simple Cache entries + LevelDB `.ldb` + Electron `app.asar` + 50 skills + 2 MCP configs + 10 LaunchAgents) measured on Apple Silicon macOS (warm page cache, full process wall-clock time via `/usr/bin/time -l`, 1 warm-up + 3 timed runs). All three engines verified 9/9 transcript secret parity.
 
-| | Blood (`bloodtest` v0.1.0) | Rust (`std::thread`, zero crates) | Python 3.14 (single-threaded `re`) |
+| | Blood (`bloodtest` v0.2.0) | Rust (`std::thread`, zero crates) | Python 3.14 (single-threaded `re`) |
 |---|---:|---:|---:|
 | Parallelism | Multi-threaded (`PoolTasks`) | Multi-threaded (`std::thread`) | Single-threaded |
-| Median time | **113.8 ms** | 114.0 ms | 50,558.1 ms |
-| Individual runs | 113.7 / 114.6 / 113.8 ms | 132.0 / 114.0 / **100.8** ms | 49,596 / 50,558 / 51,910 ms |
-| Throughput | ~4.4 GB/s | ~4.4 GB/s | ~9.9 MB/s |
-| Peak RSS | 32.64 MB | 30.41 MB | **29.34 MB** |
-| Binary size | 1,139 KB | **487 KB** | n/a |
+| Median time | 135.5 ms | 134.2 ms | 49,289.3 ms |
+| Individual runs | 140.3 / 134.2 / 135.5 ms | **134.1** / 134.2 / 142.6 ms | 49,289 / 49,100 / 50,621 ms |
+| Throughput | ~3.87 GB/s (~3.61 GiB/s) | ~3.91 GB/s (~3.64 GiB/s) | ~10.7 MB/s |
+| Peak RSS | 33.28 MB | 30.41 MB | **29.33 MB** |
+| Binary size | 1,382 KB | **487 KB** | n/a |
 | Transcript secrets | 9/9 | 9/9 | 9/9 |
-| Skills / MCP / persistence | 52 hashed files + 4 MCPs (17 findings) | Not implemented | Not implemented |
+| Desktop cache / LevelDB / ASAR / Skills / MCP | 200 cache + LevelDB + ASAR + 52 hashed files (20 additional findings) | Not implemented | Not implemented |
 
-**Where Rust wins:** smaller binary (`487 KB` vs `1,139 KB`), slightly lower peak RSS (`30.41 MB` vs `32.64 MB`), and the fastest single run (`100.8 ms` vs `113.7 ms`).
+**Where Rust wins:** smaller binary (`487 KB` vs `1,382 KB`) and slightly lower peak RSS (`30.41 MB` vs `33.28 MB`). A 1.3 ms gap across 3 runs with a 6-8 ms spread is a tie on throughput (~3.9 GB/s).
 
-**Where Blood holds up:** median wall-clock time matches the multi-threaded Rust baseline (~4.4 GB/s) while also running the full skill, MCP, and persistence audit in the same pass, with zero `Net` capability in `package.blood`. The Python baseline is single-threaded `re` for parity verification, not a tuned parallel scanner.
+**Where Blood holds up:** median wall-clock time ties the multi-threaded Rust baseline while also running Pillar 1 (Chromium Simple Cache, LevelDB, Electron ASAR entropy) and Pillars 2-3 (skills, MCP configs, LaunchAgents) in the same pass, with zero `Net` capability in `package.blood`. The Python baseline is single-threaded `re` for parity verification, not a tuned parallel scanner.
 
 Reproduce locally:
 
@@ -243,37 +258,28 @@ python3 benchmarks/run_bench.py --mb 500 --runs 3
 
 ## Real-world developer Mac smoke test
 
-We also ran `bloodtest` inside `sandbox-exec` (network and file writes denied) on an active developer MacBook Pro. Aggregate redacted counts only:
+We ran `bloodtest` v0.2.0 inside `sandbox-exec` (network and file writes denied) on an active developer MacBook Pro with 12 installed Electron desktop apps. Aggregate redacted counts only:
 
 | Coverage | Result |
 |---|---:|
-| Total data walked (`~/.claude`, `~/.codex`, `~/.cursor`, `~/.gemini`) | 52.36 GB |
-| Elapsed time | 25.8 seconds |
-| Text scanned | 14.35 GB across 182,924 files (~0.56 GB/s) |
-| Binary and SQLite files sniffed and skipped | 38.01 GB |
+| Total files audited across all 4 pillars | 421,265 files (37.5 seconds; ~386 MB/s across cold small files) |
+| Data scanned (transcripts, caches, LevelDB, ASAR, configs) | 14.46 GB (38.01 GB binary/SQLite sniffed and skipped) |
 | Crashes / permission hangs | 0 / 0 |
 
 | Findings | Result |
 |---|---:|
-| Unique format-validated secrets in plaintext transcripts | **183** |
-| Total occurrences | 1,073 |
-| Secrets hardcoded in MCP configs | 7 |
-| Unpinned MCP packages | 15 |
-| Toxic flow correlations | 1 |
-| MCP servers audited | 52 |
-| Skills and configs hashed with SHA-256 | 270 |
-| Items with `.oms.sig` files present | 0 |
-
-Matched formats included GitHub tokens passing IEEE CRC32+Base62 validation, Stripe keys with the `sk_live_` prefix, AWS Access Key IDs passing Base32 account decode, AI provider keys, Supabase `service_role` JWTs, and remote database URIs.
+| `CONFIRMED_TRANSMITTED` desktop pixel beacon clusters | **1** (19 cached 1x1 GIF responses, 78-79 params, 18/19 carry a non-generic title parameter whose values are redacted here, 17/19 with 36-char UUID) |
+| Custom `.node` native addons referencing OS input/ID APIs (stock Electron excluded) | 4 |
+| `PRESENT_OR_DORMANT` desktop Local Storage LevelDB telemetry traces | 3 |
+| High-entropy alerts across 12 installed Electron `app.asar` bundles | 0 |
+| Unique format-validated secrets in plaintext CLI transcripts | **185** (1,073 occurrences) |
+| Secrets hardcoded in MCP configs / unpinned MCP packages | 7 / 15 |
+| Skills and configs hashed with SHA-256 (`.oms.sig` present) | 270 (0) |
 
 Two important caveats:
 
-- **"Format-validated" does not mean "live."** Only GitHub classic tokens carry a cryptographic checksum (CRC32+Base62); verifying whether any credential is active requires a network call, which `bloodtest` does not make.
-- **SQLite and binary files are skipped in v0.1.** Tools that keep most chat history in SQLite databases (such as Cursor under `~/Library/Application Support`) fall into the skipped byte count above and are not covered by v0.1.
-
-## Roadmap (v0.2 planned)
-
-Desktop app forensics (opt-in Chromium cache, LevelDB, and native binary inspection) is planned for v0.2 so v0.1 stays fast, vendor-neutral, and low-noise.
+- **"Format-validated" does not mean "live."** Of the formats `bloodtest` validates, only GitHub classic tokens carry a verifiable checksum (IEEE CRC32+Base62, non-cryptographic); verifying whether any credential is active requires a network call, which `bloodtest` does not make.
+- **Fingerprints and SQLite coverage:** Token fingerprints (`fp:`) are truncated SHA-256 hashes of the matched token (DB URI fingerprints hash `(scheme, user, host)` only, never the password); treat exported SARIF/JSON as internal artifacts. SQLite and binary files in transcript roots are skipped.
 
 ## License
 

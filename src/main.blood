@@ -1,13 +1,13 @@
 namespace bloodtest
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 priv fn usage_text() -> str {
-    "bloodtest v0.1.0 - Zero-network, read-only security audit for your AI dev stack\n\n"
+    "bloodtest v0.2.0 - Zero-network, read-only security audit for your AI dev stack\n\n"
 }
 
 priv fn help_text() -> str {
-    let b = std.bytes.Bytes.with_capacity(1024)
+    let b = std.bytes.Bytes.with_capacity(1400)
     b.push_str(usage_text())
     b.push_str("USAGE:\n")
     b.push_str("  bloodtest [OPTIONS]\n\n")
@@ -16,13 +16,19 @@ priv fn help_text() -> str {
     b.push_str("  --workspace <dir>         Workspace directory to audit (default: current directory)\n")
     b.push_str("  --json                    Emit structured JSON report to stdout\n")
     b.push_str("  --sarif                   Emit OASIS SARIF 2.1.0 report to stdout\n")
-    b.push_str("  --diff <prev.json>        Compare current pins, MCPs, and findings against a baseline JSON\n")
+    b.push_str("  --domains                 Print unique observed telemetry/beacon hostnames (one per line)\n")
+    b.push_str("  --diff <prev.json>        Compare current hashes, MCPs, and findings against a baseline JSON\n")
+    b.push_str("  --include-browsers        Also scan Chrome/Arc/Brave/Edge caches (AI web domains only)\n")
+    b.push_str("  --show-titles             Opt-in: display decoded private chat/page titles locally\n")
+    b.push_str("  --export-evidence <dir>   Copy matched cache/LevelDB artifacts + SHA256SUMS.txt + report.json\n")
+    b.push_str("  --draft-dsar <dir>        Generate offline GDPR/ePrivacy/CCPA request drafts from observed beacons\n")
     b.push_str("  --posture                 Opt-in non-root CIS macOS checks (spawns csrutil/spctl/socketfilterfw)\n")
     b.push_str("  --no-transcripts          Skip multi-GB CLI transcript secret scanning\n")
+    b.push_str("  --no-desktop              Skip Pillar 1 desktop/Electron cache, LevelDB, and ASAR forensics\n")
     b.push_str("  --all                     Show all findings in terminal scorecard (default caps at 25)\n")
     b.push_str("  --no-color                Disable ANSI terminal colors\n")
     b.push_str("  --fail-on <level>         Exit 1 at or above severity: critical|high|medium|low|info (default: high)\n")
-    b.push_str("  --fail-on-evidence <tier> Restrict exit-1 gate to evidence tier: active|dormant\n")
+    b.push_str("  --fail-on-evidence <tier> Restrict exit-1 gate: confirmed|active|dormant\n")
     b.push_str("  --version, -V             Print version and exit\n")
     b.push_str("  --help, -h                Print this help text and exit\n\n")
     b.push_str("EXIT CODES:\n")
@@ -32,10 +38,18 @@ priv fn help_text() -> str {
     b.to_str() catch { _ => "bloodtest --help\n" }
 }
 
+pub struct FullScanOutput {
+    pub report: bloodtest.model.Report,
+    pub evidence: Vec<bloodtest.model.EvidenceArtifact>,
+}
+
 /// Core pure-read scan orchestration. Notice the effect signature: ZERO Net, ZERO Process!
-pub fn run_scan_core(cfg: bloodtest.model.ScanConfig) -> bloodtest.model.Report needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+pub fn run_scan_full(cfg: bloodtest.model.ScanConfig) -> FullScanOutput needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
 
+    let dc = bloodtest.desktop_cache.run_desktop_cache_scan(cfg)
+    let dl = bloodtest.desktop_leveldb.run_desktop_leveldb_scan(cfg)
+    let da = bloodtest.desktop_asar.run_desktop_asar_scan(cfg)
     let ag = bloodtest.agentic.run_agentic_audit(cfg)
     let pe = bloodtest.persistence.run_persistence_audit(cfg)
     let tr = bloodtest.transcripts.run_transcript_scan(cfg)
@@ -47,6 +61,30 @@ pub fn run_scan_core(cfg: bloodtest.model.ScanConfig) -> bloodtest.model.Report 
     }
 
     let findings: Vec<bloodtest.model.Finding> = []
+    for f in move dc.findings {
+        findings.push(bloodtest.model.Finding {
+            file: bloodtest.util.sanitize_output(f.file, 260),
+            detail: bloodtest.util.sanitize_output(f.detail, 420),
+            redacted_match: bloodtest.util.sanitize_output(f.redacted_match, 160),
+            ..f
+        })
+    }
+    for f in move dl.findings {
+        findings.push(bloodtest.model.Finding {
+            file: bloodtest.util.sanitize_output(f.file, 260),
+            detail: bloodtest.util.sanitize_output(f.detail, 420),
+            redacted_match: bloodtest.util.sanitize_output(f.redacted_match, 160),
+            ..f
+        })
+    }
+    for f in move da.findings {
+        findings.push(bloodtest.model.Finding {
+            file: bloodtest.util.sanitize_output(f.file, 260),
+            detail: bloodtest.util.sanitize_output(f.detail, 420),
+            redacted_match: bloodtest.util.sanitize_output(f.redacted_match, 160),
+            ..f
+        })
+    }
     for f in move ag.findings {
         findings.push(bloodtest.model.Finding {
             file: bloodtest.util.sanitize_output(f.file, 260),
@@ -76,9 +114,9 @@ pub fn run_scan_core(cfg: bloodtest.model.ScanConfig) -> bloodtest.model.Report 
 
     findings.sort_by(bloodtest.model.finding_cmp)
 
-    let total_files = ag.files_scanned + pe.files_scanned + tr.files_scanned
-    let total_bytes = ag.bytes_scanned + pe.bytes_scanned + tr.bytes_scanned
-    let total_denied = ag.permission_denied + pe.permission_denied + tr.permission_denied
+    let total_files = dc.files_scanned + dl.files_scanned + da.files_scanned + ag.files_scanned + pe.files_scanned + tr.files_scanned
+    let total_bytes = dc.bytes_scanned + dl.bytes_scanned + da.bytes_scanned + ag.bytes_scanned + pe.bytes_scanned + tr.bytes_scanned
+    let total_denied = dc.permission_denied + dl.permission_denied + da.permission_denied + ag.permission_denied + pe.permission_denied + tr.permission_denied
 
     let t1 = std.sys.Clock.now()
     let elapsed_ms = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
@@ -111,21 +149,32 @@ pub fn run_scan_core(cfg: bloodtest.model.ScanConfig) -> bloodtest.model.Report 
         elapsed_ms,
     )
 
-    bloodtest.model.Report {
-        schema_version: "0.1.0",
+    let evidence: Vec<bloodtest.model.EvidenceArtifact> = []
+    for e in move dc.evidence { evidence.push(move e) }
+    for e in move dl.evidence { evidence.push(move e) }
+
+    let report = bloodtest.model.Report {
+        schema_version: "0.2.0",
         tool_version: VERSION,
         generated_at: now_str,
         zero_network_mode: true,
-        pure_read_only: !cfg.include_posture,
+        pure_read_only: !cfg.include_posture && cfg.export_evidence_dir.is_none() && cfg.draft_dsar_dir.is_none(),
         summary,
         findings,
         skill_pins: clean_pins,
         mcp_servers: clean_mcps,
         provider_storage: tr.provider_storage,
+        desktop_beacons: dc.beacons,
+        telemetry_domains: dc.domains,
         opt_out_matrix: pe.opt_out_matrix,
         posture_checks: [],
         diff_entries: [],
     }
+    FullScanOutput { report, evidence }
+}
+
+pub fn run_scan_core(cfg: bloodtest.model.ScanConfig) -> bloodtest.model.Report needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    run_scan_full(cfg).report
 }
 
 priv fn should_fail_exit(report: bloodtest.model.Report, cfg: bloodtest.model.ScanConfig) -> bool {
@@ -154,10 +203,16 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         workspace_dir: pwd,
         custom_root: .None,
         include_transcripts: true,
+        include_desktop: true,
+        include_browsers: false,
+        show_titles: false,
         include_posture: false,
         output_json: false,
         output_sarif: false,
+        output_domains: false,
         diff_path: .None,
+        export_evidence_dir: .None,
+        draft_dsar_dir: .None,
         no_color: no_color_env,
         fail_on: .High,
         fail_on_evidence: .None,
@@ -179,10 +234,30 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
             },
             "--json" => { cfg.output_json = true },
             "--sarif" => { cfg.output_sarif = true },
+            "--domains" => { cfg.output_domains = true },
+            "--include-browsers" => { cfg.include_browsers = true },
+            "--show-titles" => { cfg.show_titles = true },
             "--posture" => { cfg.include_posture = true },
             "--no-transcripts" => { cfg.include_transcripts = false },
+            "--no-desktop" => { cfg.include_desktop = false },
             "--all" => { show_all = true },
             "--no-color" => { cfg.no_color = true },
+            "--export-evidence" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("bloodtest: --export-evidence requires an output directory")
+                    return 2u8
+                }
+                i += 1
+                cfg.export_evidence_dir = .Some(args[i].clone())
+            },
+            "--draft-dsar" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("bloodtest: --draft-dsar requires an output directory")
+                    return 2u8
+                }
+                i += 1
+                cfg.draft_dsar_dir = .Some(args[i].clone())
+            },
             "--path" => {
                 if i + 1 >= args.len() {
                     std.sys.Stdio.eprintln("bloodtest: --path requires a directory argument")
@@ -285,7 +360,8 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         }
     }
 
-    let report = run_scan_core(cfg)
+    let scan_out = run_scan_full(cfg)
+    let report = scan_out.report
 
     // Opt-in --posture: only runs subprocesses when explicitly requested
     if cfg.include_posture {
@@ -307,6 +383,45 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
             },
         }
         report.diff_entries = bloodtest.output.compute_diff(prev_report, report, cfg.include_transcripts)
+    }
+
+    // Opt-in --export-evidence <dir> (ONLY writes files when explicitly passed!)
+    if cfg.export_evidence_dir is .Some(edir) {
+        match bloodtest.forensics_io.export_evidence_bundle(edir, report, scan_out.evidence.view_of()) {
+            .Ok(cnt) => {
+                std.sys.Stdio.eprintln("bloodtest: exported $cnt evidence artifact(s) + SHA256SUMS.txt + report.json to $edir")
+            },
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodtest: --export-evidence failed: $msg")
+                return 2u8
+            },
+        }
+    }
+
+    // Opt-in --draft-dsar <dir> (100% offline template generator)
+    if cfg.draft_dsar_dir is .Some(ddir) {
+        match bloodtest.forensics_io.generate_dsar_drafts(ddir, report) {
+            .Ok(cnt) => {
+                std.sys.Stdio.eprintln("bloodtest: generated $cnt offline GDPR/ePrivacy/CCPA draft(s) in $ddir")
+            },
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodtest: --draft-dsar failed: $msg")
+                return 2u8
+            },
+        }
+    }
+
+    // --domains mode: emit unique telemetry/beacon hostnames (one per line) for external DNS CNAME checks
+    if cfg.output_domains {
+        let dbuf = std.bytes.Bytes.new()
+        for dom in report.telemetry_domains {
+            dbuf.push_str(dom)
+            dbuf.push_byte('\n')
+        }
+        let s = dbuf.to_str() catch { _ => "" }
+        let write_res = try std.sys.Stdio.write_out(s)
+        if write_res.is_err() { return 2u8 }
+        return 0u8
     }
 
     let out_str = if cfg.output_json {

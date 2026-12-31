@@ -1,0 +1,298 @@
+namespace bloodtest.forensics_io
+
+priv fn sanitize_slug(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() && out.len() < 48 {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+        i += 1
+    }
+    let res = out.to_str() catch { _ => "artifact" }
+    if res.is_empty() || res == "." || res == ".." { "artifact" } else { res }
+}
+
+priv fn ensure_safe_empty_dir(out_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    // Normalize trailing slashes and '/.' so symlink/ or symlink/. cannot bypass lstat!
+    let clean = std.path.normalize(bloodtest.util.trim_trailing_slashes(out_dir))
+    let st_res = try std.sys.Fs.stat(clean)
+    match st_res {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                return .Err("refusing to write into symlink output directory: $clean")
+            }
+            if st.kind != .Dir {
+                return .Err("output path exists and is not a directory: $clean")
+            }
+            let existing = std.sys.Fs.list(clean) catch { _ => return .Err("failed to inspect output directory: $clean") }
+            if existing.len() > 0 {
+                return .Err("refusing to overwrite non-empty directory: $clean (pass a new or empty directory)")
+            }
+        },
+        .Err(_) => {
+            std.sys.Fs.create_dir_mode(clean, 0o700u32) catch {
+                _ => {
+                    std.sys.Fs.make_dir_all(clean) catch { _ => return .Err("failed to create output directory: $clean") }
+                },
+            }
+        },
+    }
+    .Ok(())
+}
+
+/// Opt-in `--export-evidence <dir>`: copies matched cache/LevelDB artifacts into `<dir>` with single-pass SHA-256
+/// verification, writes `SHA256SUMS.txt`, redacted `report.json`, `.gitignore`, and `README_SENSITIVE.txt`.
+pub fn export_evidence_bundle(
+    out_dir: str,
+    report: bloodtest.model.Report,
+    artifacts: [bloodtest.model.EvidenceArtifact],
+) -> Result<u64, str> needs { std.sys.Fs } {
+    match ensure_safe_empty_dir(out_dir) {
+        .Err(msg) => return .Err(msg),
+        .Ok(_) => {},
+    }
+
+    // Drop .gitignore so exported raw cache files are never accidentally committed
+    std.sys.write_text(std.path.join(out_dir, ".gitignore"), "*\n") catch {
+        _ => return .Err("failed to write .gitignore in $out_dir"),
+    }
+
+    // Drop clear privacy warning
+    let warn_txt = "SENSITIVE FORENSIC EVIDENCE BUNDLE (bloodtest v0.2.0)\n"
+    warn_txt.push("======================================================\n\n")
+    warn_txt.push("WARNING: Raw Chromium cache files and LevelDB files in raw/ may contain\n")
+    warn_txt.push("unredacted URLs, page/chat titles, cookies, and multi-origin Local Storage\n")
+    warn_txt.push("session tokens. Do NOT commit this directory to git or share it publicly.\n\n")
+    warn_txt.push("Files included:\n")
+    warn_txt.push("  - report.json    : Redacted bloodtest JSON report\n")
+    warn_txt.push("  - SHA256SUMS.txt : Single-pass SHA-256 integrity manifest\n")
+    warn_txt.push("  - raw/           : Copied matched cache and LevelDB evidence artifacts\n")
+    std.sys.write_text(std.path.join(out_dir, "README_SENSITIVE.txt"), warn_txt) catch {
+        _ => return .Err("failed to write README_SENSITIVE.txt"),
+    }
+
+    // Always strip --show-titles from exported report.json so it stays strictly redacted!
+    let redacted_beacons: Vec<bloodtest.model.DesktopBeacon> = []
+    for b in report.desktop_beacons {
+        redacted_beacons.push(bloodtest.model.DesktopBeacon {
+            shown_titles: [],
+            ..b.clone()
+        })
+    }
+    let redacted_report = bloodtest.model.Report {
+        desktop_beacons: redacted_beacons,
+        ..report.clone()
+    }
+    let report_json = bloodtest.output.render_json(redacted_report)
+    let report_sha = bloodtest.util.sha256_hex(report_json)
+    std.sys.write_text(std.path.join(out_dir, "report.json"), report_json) catch {
+        _ => return .Err("failed to write report.json"),
+    }
+
+    let raw_dir = std.path.join(out_dir, "raw")
+    std.sys.Fs.make_dir_all(raw_dir) catch {
+        _ => return .Err("failed to create raw/ directory"),
+    }
+
+    let manifest = std.bytes.Bytes.with_capacity(2048)
+    manifest.push_str("$report_sha  report.json\n")
+
+    let copied: u64 = 0
+    let dummy_denied: u64 = 0
+    let seen_src: Set<str> = Set.new()
+
+    for art in artifacts {
+        if !seen_src.insert(art.abs_path.clone()) { continue }
+        if copied >= 500 { break }
+        // Single bounded regular-file read -> hash -> write (prevents TOCTOU double-read & FIFO hangs)
+        let .Some(bytes) = bloodtest.util.read_regular_file_bounded(art.abs_path, 16_777_216u64, mut dummy_denied) else { continue }
+        let sha = bloodtest.util.sha256_hex(bytes.view_of())
+        let app_slug = sanitize_slug(art.app)
+        let kind_slug = sanitize_slug(art.kind)
+        let base_slug = sanitize_slug(bloodtest.util.basename(art.abs_path))
+        let short_h = if sha.len() >= 12 { sha[0..12].clone() } else { sha.clone() }
+        let rel_name = "raw/${app_slug}_${kind_slug}_${short_h}_${base_slug}"
+        let dst = std.path.join(out_dir, rel_name)
+        std.sys.Fs.write(dst, bytes) catch { _ => continue }
+        manifest.push_str("$sha  $rel_name\n")
+        copied += 1
+    }
+
+    let manifest_str = manifest.to_str() catch { _ => "" }
+    std.sys.write_text(std.path.join(out_dir, "SHA256SUMS.txt"), manifest_str) catch {
+        _ => return .Err("failed to write SHA256SUMS.txt"),
+    }
+
+    .Ok(copied)
+}
+
+priv fn privacy_contact_for_observed_host(host: str) -> str {
+    if host.ends_with(".anthropic.com") || host == "anthropic.com" {
+        "privacy@anthropic.com / dpo@anthropic.com"
+    } else if host.contains("sift.com") || host == "cdn.siftscience.com" {
+        "privacy@sift.com"
+    } else if host.ends_with(".openai.com") || host == "openai.com" {
+        "privacy@openai.com"
+    } else if host.ends_with(".cursor.com") || host.ends_with(".cursor.sh") {
+        "privacy@cursor.com"
+    } else if host.ends_with(".notion.so") || host.ends_with(".notion.com") {
+        "privacy@makenotion.com"
+    } else if host.ends_with(".slack.com") || host.ends_with(".slack-edge.com") {
+        "privacy@slack.com"
+    } else {
+        "[DATA CONTROLLER PRIVACY CONTACT]"
+    }
+}
+
+/// Opt-in `--draft-dsar <dir>`: 100% offline GDPR (Articles 15/17/18/21/77 + ePrivacy Art. 5(3))
+/// and CCPA/CPRA (§ 1798.105/110/120) request template generator populated strictly from observed beacons.
+pub fn generate_dsar_drafts(
+    out_dir: str,
+    report: bloodtest.model.Report,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    match ensure_safe_empty_dir(out_dir) {
+        .Err(msg) => return .Err(msg),
+        .Ok(_) => {},
+    }
+
+    // Group ONLY CONFIRMED_TRANSMITTED (confirmed_http == true) beacons by app
+    let app_beacons: Map<str, Vec<u64>> = Map.new()
+    let app_order: Vec<str> = []
+    let i: u64 = 0
+    while i < report.desktop_beacons.len() {
+        if !report.desktop_beacons[i].confirmed_http {
+            i += 1
+            continue
+        }
+        let app = report.desktop_beacons[i].app.clone()
+        match app_beacons.lookup(app) {
+            .Some(list) => {
+                list.push(i)
+                app_beacons.insert(app, move list)
+            },
+            .None => {
+                app_order.push(app.clone())
+                app_beacons.insert(app, [i])
+            },
+        }
+        i += 1
+    }
+
+    let written: u64 = 0
+    for app in app_order {
+        let idxs = app_beacons.lookup(app) ?? []
+        if idxs.len() == 0 { continue }
+
+        let total_beacons: u64 = 0
+        let hosts: Vec<str> = []
+        let contacts: Vec<str> = []
+        let seen_c: Set<str> = Set.new()
+        let param_summary = std.bytes.Bytes.new()
+        let min_utc = ""
+        let max_utc = ""
+
+        for bi in idxs {
+            let b = report.desktop_beacons[bi]
+            total_beacons += b.count
+            hosts.push("${b.host}${b.path_template} (${b.count} cached responses, ${b.min_params}-${b.max_params} params)")
+            let c = privacy_contact_for_observed_host(b.host)
+            if seen_c.insert(c.clone()) { contacts.push(c) }
+            if !b.earliest_utc.is_empty() {
+                if min_utc.is_empty() || std.bytes.cmp(b.earliest_utc, min_utc) == .Less {
+                    min_utc = b.earliest_utc.clone()
+                }
+            }
+            if !b.latest_utc.is_empty() {
+                if max_utc.is_empty() || std.bytes.cmp(b.latest_utc, max_utc) == .Greater {
+                    max_utc = b.latest_utc.clone()
+                }
+            }
+            if b.param_names.len() > 0 {
+                let clean_ps: Vec<str> = []
+                for pn in b.param_names {
+                    clean_ps.push(bloodtest.util.sanitize_output(pn, 48))
+                }
+                param_summary.push_str("  - ${b.host}: ${std.text.join(clean_ps, ", ")}\n")
+            }
+        }
+        let date_range = if !min_utc.is_empty() && !max_utc.is_empty() {
+            "$min_utc through $max_utc"
+        } else {
+            ""
+        }
+
+        let slug = sanitize_slug(app)
+        let contact_line = std.text.join(contacts, "; ")
+        let host_lines = std.text.join(hosts, "\n  - ")
+        let psum = param_summary.to_str() catch { _ => "" }
+        let dr = if date_range.is_empty() { "[OBSERVED CACHE DATES]" } else { date_range }
+
+        // 1. EU/UK GDPR + ePrivacy Art. 5(3) Draft
+        let gdpr = std.bytes.Bytes.with_capacity(2048)
+        gdpr.push_str("Subject: Data Subject Access, Erasure, and Objection Request (GDPR Articles 15, 17, 18, 21 & ePrivacy Art. 5(3))\n")
+        gdpr.push_str("To: $contact_line\n")
+        gdpr.push_str("Date: ${report.generated_at}\n")
+        gdpr.push_str("From: [YOUR FULL NAME] <[YOUR ACCOUNT EMAIL]>\n\n")
+        gdpr.push_str("Dear Privacy Team / Data Protection Officer,\n\n")
+        gdpr.push_str("I am writing as a user of the $app desktop application to exercise my rights under Regulation (EU) 2016/679 (GDPR) and Directive 2002/58/EC (ePrivacy Directive Art. 5(3)).\n\n")
+        gdpr.push_str("1. Observed Local Cache Artifacts (CONFIRMED_TRANSMITTED tier):\n")
+        gdpr.push_str("   An offline, zero-network forensic inspection of my local HTTP disk cache on ${report.generated_at} identified $total_beacons cached beacon response(s) between $dr:\n")
+        gdpr.push_str("  - $host_lines\n\n")
+        if !psum.is_empty() {
+            gdpr.push_str("   Observed query parameter names (values omitted from this draft):\n")
+            gdpr.push_str(psum)
+            gdpr.push_str("\n")
+        }
+        gdpr.push_str("2. Requests:\n")
+        gdpr.push_str("   - Article 15 (Access): Provide a complete copy of all telemetry, device fingerprinting, session, and behavioral data collected from my account/device, including every downstream recipient or sub-processor receiving data via the endpoints listed above.\n")
+        gdpr.push_str("   - ePrivacy Art. 5(3): Identify the lawful basis and consent record (if any) relied upon for storing or reading terminal-equipment identifiers and fingerprinting attributes.\n")
+        gdpr.push_str("   - Article 21 (Objection): I object to any processing of my device fingerprints, page/chat titles, or behavioral telemetry under Article 6(1)(f) legitimate interests.\n")
+        gdpr.push_str("   - Article 17 & 19 (Erasure & Downstream Notice): Erase all such telemetry and fingerprinting profiles and notify each downstream recipient of this erasure.\n")
+        gdpr.push_str("   - Article 18 (Restriction): Restrict processing pending resolution of this request.\n\n")
+        gdpr.push_str("Please respond within the statutory one-month period under Article 12(3). If unresolved, I reserve the right to lodge a complaint with a supervisory authority under Article 77.\n\n")
+        gdpr.push_str("Tool Note: Generated 100% offline by bloodtest v0.2.0 from local disk cache inspection only. This template is informational and not legal advice.\n")
+
+        let gdpr_str = gdpr.to_str() catch { _ => "" }
+        std.sys.write_text(std.path.join(out_dir, "${slug}_gdpr_eprivacy_draft.txt"), gdpr_str) catch {
+            _ => return .Err("failed to write GDPR draft for $app"),
+        }
+        written += 1
+
+        // 2. California CCPA/CPRA Draft
+        let ccpa = std.bytes.Bytes.with_capacity(2048)
+        ccpa.push_str("Subject: CCPA/CPRA Request to Know, Delete, and Opt Out of Sharing (Cal. Civ. Code §§ 1798.105, 1798.110, 1798.120)\n")
+        ccpa.push_str("To: $contact_line\n")
+        ccpa.push_str("Date: ${report.generated_at}\n")
+        ccpa.push_str("From: [YOUR FULL NAME] <[YOUR ACCOUNT EMAIL]>\n\n")
+        ccpa.push_str("Dear Privacy Team,\n\n")
+        ccpa.push_str("Pursuant to the California Consumer Privacy Act as amended by the CPRA, I submit the following verifiable consumer request regarding my $app desktop application usage.\n\n")
+        ccpa.push_str("Observed local disk cache records ($total_beacons cached responses, $dr):\n")
+        ccpa.push_str("  - $host_lines\n\n")
+        ccpa.push_str("I hereby request that you:\n")
+        ccpa.push_str("  1. Disclose (Cal. Civ. Code § 1798.110 / § 1798.115) all categories and specific pieces of personal information, device identifiers, and telemetry parameters collected via these endpoints, and the categories of third parties/service providers to whom they were disclosed.\n")
+        ccpa.push_str("  2. Delete (§ 1798.105) all telemetry and fingerprinting data associated with my account and direct your service providers/contractors to delete the same.\n")
+        ccpa.push_str("  3. Opt me out of any sale or cross-context behavioral sharing (§ 1798.120) and limit use of any sensitive personal information (§ 1798.121).\n\n")
+        ccpa.push_str("Please confirm receipt and fulfill this request within the 45-day statutory window (§ 1798.130).\n\n")
+        ccpa.push_str("Tool Note: Generated 100% offline by bloodtest v0.2.0 from local disk cache inspection only. This template is informational and not legal advice.\n")
+
+        let ccpa_str = ccpa.to_str() catch { _ => "" }
+        std.sys.write_text(std.path.join(out_dir, "${slug}_ccpa_cpra_draft.txt"), ccpa_str) catch {
+            _ => return .Err("failed to write CCPA draft for $app"),
+        }
+        written += 1
+    }
+
+    if written == 0 {
+        std.sys.write_text(
+            std.path.join(out_dir, "README.txt"),
+            "No CONFIRMED_TRANSMITTED desktop beacons were observed in this scan, so no vendor DSAR drafts were generated.\n",
+        ) catch { _ => return .Err("failed to write README.txt") }
+    }
+
+    .Ok(written)
+}

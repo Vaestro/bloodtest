@@ -1,0 +1,942 @@
+namespace bloodtest.desktop_cache
+
+// Chromium Simple Cache format constants (net/disk_cache/simple/simple_entry_format.h)
+pub const SIMPLE_INITIAL_MAGIC: u64 = 0xfcfb6d1ba7725c30u64
+pub const SIMPLE_FINAL_MAGIC: u64 = 0xf4fa6f45970d41d8u64
+pub const FLAG_HAS_KEY_SHA256: u32 = 2u32
+// Microseconds between 1601-01-01T00:00:00Z (Windows/Chromium epoch) and 1970-01-01T00:00:00Z
+pub const CHROMIUM_EPOCH_OFFSET_US: i64 = 11_644_473_600_000_000i64
+
+pub struct CacheEntryParsed {
+    pub valid: bool,
+    pub url: str,
+    pub host: str,
+    pub path: str,
+    pub query: str,
+    pub has_http_response: bool,
+    pub http_status: str,
+    pub content_type: str,
+    pub has_ssid_cookie: bool,
+    pub timestamp_utc: str,
+    pub timestamp_unix: i64,
+    pub timestamp_source: str,
+}
+
+pub struct CacheFileTask {
+    pub app: str,
+    pub abs_path: str,
+    pub disp_path: str,
+    pub is_browser: bool,
+    pub show_titles: bool,
+}
+
+pub struct CacheFileHit {
+    pub app: str,
+    pub abs_path: str,
+    pub disp_path: str,
+    pub host: str,
+    pub path_template: str,
+    pub param_count: u64,
+    pub param_names: Vec<str>,
+    pub has_http_response: bool,
+    pub http_status: str,
+    pub content_type: str,
+    pub has_ssid_cookie: bool,
+    pub timestamp_utc: str,
+    pub timestamp_unix: i64,
+    pub has_uuid: bool,
+    pub has_private_title: bool,
+    pub has_generic_title: bool,
+    pub private_title_len: u64,
+    pub shown_title: str,
+    pub is_script_ref: bool,
+    pub script_name: str,
+    pub bytes_scanned: u64,
+    pub permission_denied: bool,
+}
+
+pub struct DesktopCacheResult {
+    pub findings: Vec<bloodtest.model.Finding>,
+    pub beacons: Vec<bloodtest.model.DesktopBeacon>,
+    pub domains: Vec<str>,
+    pub evidence: Vec<bloodtest.model.EvidenceArtifact>,
+    pub files_scanned: u64,
+    pub bytes_scanned: u64,
+    pub permission_denied: u64,
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    if off + 4 > b.len() { return 0u32 }
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8u32)
+        | (b[off + 2].to_u32() << 16u32)
+        | (b[off + 3].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    if off + 8 > b.len() { return 0u64 }
+    let lo = read_u32_le(b, off).to_u64()
+    let hi = read_u32_le(b, off + 4).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn read_i64_le(b: [u8], off: u64) -> i64 {
+    read_u64_le(b, off).to_i64()
+}
+
+/// Extract actual http(s) URL from Chromium Simple Cache key by taking the last space-delimited
+/// token starting with `http://` or `https://` (avoids matching nested query params like `&u=https://...`).
+pub fn extract_url_from_cache_key(raw_key: str) -> str {
+    let tokens = raw_key.trim().split(" ")
+    let i = tokens.len()
+    while i > 0 {
+        i -= 1
+        let t = tokens[i].trim()
+        // Strip leading Chromium partition prefixes like "1/0/" or "0/0/"
+        let clean = if t.starts_with("1/0/") || t.starts_with("0/0/") {
+            t[4..t.len()].clone()
+        } else {
+            t
+        }
+        if clean.starts_with("https://") || clean.starts_with("http://") {
+            return clean
+        }
+    }
+    ""
+}
+
+priv fn is_safe_hostname(host: str) -> bool {
+    // Strictly [a-z0-9.-], no leading '-', '.', '+', '@' (prevents xargs/dig option injection)
+    if host.is_empty() || host.len() > 253 { return false }
+    let first = host.byte(0)
+    if first == '-' || first == '.' || first == '+' || first == '@' { return false }
+    let i: u64 = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn split_url(url: str) -> (str, str, str) {
+    let sch = url.find("://") catch { _ => return ("", "", "") }
+    let rest = url[sch + 3..url.len()].clone()
+    let slash = rest.find("/") catch { _ => rest.len() }
+    let q_early = rest.find("?") catch { _ => rest.len() }
+    let host_end = if slash < q_early { slash } else { q_early }
+    let host_port = rest[0..host_end].clone()
+    let colon = host_port.find(":") catch { _ => host_port.len() }
+    let host = std.text.ascii_lower_str(host_port[0..colon].clone())
+    let after_host = rest[host_end..rest.len()].clone()
+    let q = after_host.find("?") catch { _ => after_host.len() }
+    let path = if q > 0 { after_host[0..q].clone() } else { "/" }
+    let query = if q + 1 < after_host.len() { after_host[q + 1..after_host.len()].clone() } else { "" }
+    (host, path, query)
+}
+
+priv fn chromium_us_to_unix_sec(us_1601: i64) -> Option<i64> {
+    if us_1601 <= CHROMIUM_EPOCH_OFFSET_US { return .None }
+    let unix_us = us_1601 - CHROMIUM_EPOCH_OFFSET_US
+    let unix_sec = unix_us / 1_000_000i64
+    // Sanity window: 2015-01-01 .. 2040-01-01
+    if unix_sec < 1_420_070_400i64 || unix_sec > 2_208_988_800i64 {
+        return .None
+    }
+    .Some(unix_sec)
+}
+
+priv fn format_unix_utc(unix_sec: i64) -> str {
+    if unix_sec <= 0 { return "" }
+    let ts = std.time.Timestamp { ns: unix_sec * 1_000_000_000i64 }
+    std.time.format_rfc3339(ts)
+}
+
+/// Pure-Blood parser for a Chromium Simple Cache `*_0` entry buffer.
+pub fn parse_simple_cache_bytes(data: [u8], fallback_mtime_sec: i64) -> CacheEntryParsed {
+    let empty = CacheEntryParsed {
+        valid: false,
+        url: "",
+        host: "",
+        path: "",
+        query: "",
+        has_http_response: false,
+        http_status: "",
+        content_type: "",
+        has_ssid_cookie: false,
+        timestamp_utc: "",
+        timestamp_unix: 0,
+        timestamp_source: "",
+    }
+    if data.len() < 48 { return empty }
+    if read_u64_le(data, 0) != SIMPLE_INITIAL_MAGIC { return empty }
+    let key_len = read_u32_le(data, 12).to_u64()
+    if key_len == 0 || key_len > 65_536u64 || 24u64 + key_len > data.len() { return empty }
+
+    let raw_key = std.text.from_utf8_lossy(data[24..24 + key_len])
+    let url = extract_url_from_cache_key(raw_key)
+    if url.is_empty() { return empty }
+    let parts = split_url(url)
+
+    let has_resp = false
+    let status = ""
+    let ctype = ""
+    let has_ssid = false
+    let ts_unix: i64 = 0
+    let ts_src = ""
+
+    // Parse SimpleFileEOF (24 bytes at end) and backwards-seek Stream 0 Pickle
+    let eof_off = data.len() - 24
+    if read_u64_le(data, eof_off) == SIMPLE_FINAL_MAGIC {
+        let flags = read_u32_le(data, eof_off + 8)
+        let stream0_size = read_u32_le(data, eof_off + 16).to_u64()
+        let sha_len: u64 = if (flags & FLAG_HAS_KEY_SHA256) != 0u32 { 32u64 } else { 0u64 }
+        if stream0_size >= 28 && stream0_size <= 262_144u64 && eof_off >= sha_len + stream0_size {
+            let s0_start = eof_off - sha_len - stream0_size
+            let s0_end = s0_start + stream0_size
+            let s0 = data[s0_start..s0_end]
+            let p_flags = read_u32_le(s0, 4)
+            // Classic layout: request_time at 8, response_time at 16; modern extra_flags (bit 31): 12, 20, 28
+            let has_extra = (p_flags & 0x8000_0000u32) != 0u32
+            let resp_off: u64 = if has_extra { 20u64 } else { 16u64 }
+            let req_off: u64 = if has_extra { 12u64 } else { 8u64 }
+            if resp_off + 8 <= s0.len() {
+                match chromium_us_to_unix_sec(read_i64_le(s0, resp_off)) {
+                    .Some(u) => { ts_unix = u; ts_src = "pickle_response_time" },
+                    .None => {
+                        if req_off + 8 <= s0.len() {
+                            if chromium_us_to_unix_sec(read_i64_le(s0, req_off)) is .Some(u2) {
+                                ts_unix = u2
+                                ts_src = "pickle_request_time"
+                            }
+                        }
+                    },
+                }
+            }
+            // Locate null-delimited HTTP response header block ("HTTP/") inside first 96 bytes of Stream 0
+            let probe_lim = if 96 < s0.len() { 96 } else { s0.len() }
+            let http_at = std.bytes.find(s0, 0, probe_lim, b"HTTP/")
+            if http_at < probe_lim && http_at >= 4 {
+                has_resp = true
+                let hdr_len = read_u32_le(s0, http_at - 4).to_u64()
+                let hdr_end = if hdr_len > 0 && http_at + hdr_len <= s0.len() { http_at + hdr_len } else { s0.len() }
+                // Split null-delimited lines
+                let cur = http_at
+                let first_line = true
+                while cur < hdr_end {
+                    let nul = std.bytes.find_byte(s0, cur, hdr_end, 0u8)
+                    if nul > cur {
+                        let line = std.text.from_utf8_lossy(s0[cur..nul])
+                        if first_line {
+                            status = bloodtest.util.sanitize_output(line.trim(), 48)
+                            first_line = false
+                        } else {
+                            let lo = std.text.ascii_lower_str(line)
+                            if lo.starts_with("content-type:") {
+                                let v = line[13..line.len()].trim()
+                                let semi = v.find(";") catch { _ => v.len() }
+                                ctype = bloodtest.util.sanitize_output(v[0..semi].trim(), 48)
+                            } else if lo.starts_with("set-cookie:") && lo.contains("__ssid=") {
+                                has_ssid = true
+                            }
+                        }
+                    }
+                    if nul >= hdr_end { break }
+                    cur = nul + 1
+                }
+            }
+        }
+    }
+
+    if ts_unix == 0 && fallback_mtime_sec > 1_420_070_400i64 {
+        ts_unix = fallback_mtime_sec
+        ts_src = "file_mtime_fallback"
+    }
+
+    CacheEntryParsed {
+        valid: true,
+        url,
+        host: parts.0,
+        path: parts.1,
+        query: parts.2,
+        has_http_response: has_resp,
+        http_status: status,
+        content_type: ctype,
+        has_ssid_cookie: has_ssid,
+        timestamp_utc: format_unix_utc(ts_unix),
+        timestamp_unix: ts_unix,
+        timestamp_source: ts_src,
+    }
+}
+
+priv fn is_known_tracker_host(host: str) -> bool {
+    host.starts_with("s-cdn.")
+        || host.contains(".sift.com")
+        || host == "cdn.siftscience.com"
+        || host.contains("statsig")
+        || host.ends_with("featuregates.org")
+        || host.ends_with("sentry.io")
+        || host.ends_with("datadoghq.com")
+        || host.ends_with("browser-intake-datadoghq.com")
+        || host.ends_with("segment.io")
+        || host.ends_with("segment.com")
+        || host.ends_with("posthog.com")
+        || host.ends_with("mixpanel.com")
+        || host.ends_with("amplitude.com")
+        || host.ends_with("launchdarkly.com")
+        || host.ends_with("heapanalytics.com")
+        || host.ends_with("intercom.io")
+        || host.ends_with("intercomcdn.com")
+}
+
+priv fn is_simple_cache_entry_filename(name: str) -> bool {
+    // Match strictly ^[0-9a-f]{16}_0$ (skips _1, _s, todelete_*, index)
+    if name.len() != 18 || !name.ends_with("_0") { return false }
+    let i: u64 = 0
+    while i < 16 {
+        let b = name.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn host_matches_domain(host: str, domain: str) -> bool {
+    host == domain || host.ends_with(".$domain")
+}
+
+priv fn is_ai_host_exact(host: str) -> bool {
+    host_matches_domain(host, "claude.ai")
+        || host_matches_domain(host, "anthropic.com")
+        || host_matches_domain(host, "chatgpt.com")
+        || host_matches_domain(host, "openai.com")
+        || host_matches_domain(host, "cursor.com")
+        || host_matches_domain(host, "cursor.sh")
+        || host == "gemini.google.com"
+        || host_matches_domain(host, "perplexity.ai")
+        || host_matches_domain(host, "grok.com")
+}
+
+/// Strictly match top-frame site / request host on domain boundaries (never query-string substrings!).
+priv fn raw_key_matches_ai_site(raw_key: str, req_host: str) -> bool {
+    if is_ai_host_exact(req_host) { return true }
+    let tokens = raw_key.trim().split(" ")
+    if tokens.len() <= 1 { return false }
+    // Inspect partition/top-frame tokens before the final request URL
+    let i: u64 = 0
+    while i + 1 < tokens.len() {
+        let t = tokens[i].trim()
+        let url_part = match (try t.find("https://")) {
+            .Ok(p) => t[p..t.len()].clone(),
+            .Err(_) => match (try t.find("http://")) {
+                .Ok(p2) => t[p2..t.len()].clone(),
+                .Err(_) => "",
+            },
+        }
+        if !url_part.is_empty() {
+            let parts = split_url(url_part)
+            if is_ai_host_exact(parts.0) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_beacon_path(path_lo: str) -> bool {
+    path_lo.ends_with(".gif")
+        || path_lo.contains("/images/")
+        || path_lo.contains("/pixel")
+        || path_lo.contains("/beacon")
+        || path_lo.contains("/collect")
+        || path_lo.contains("/track")
+        || path_lo.contains("/rgstr")
+        || path_lo.contains("/v1/t")
+        || path_lo.contains("/v1/p")
+        || path_lo.contains("/e/")
+        || path_lo.contains("/capture")
+}
+
+priv fn is_tracker_script(host: str, path_lo: str) -> Option<str> {
+    let base = bloodtest.util.basename(path_lo)
+    if (host.starts_with("s-cdn.") || host.contains("sift")) && base.starts_with("s-") && base.ends_with(".js") {
+        return .Some(base)
+    }
+    .None
+}
+
+priv fn is_uuid_36(s: str) -> bool {
+    if s.len() != 36 { return false }
+    if s.byte(8) != '-' || s.byte(13) != '-' || s.byte(18) != '-' || s.byte(23) != '-' { return false }
+    let i: u64 = 0
+    while i < 36 {
+        if i != 8 && i != 13 && i != 18 && i != 23 {
+            let b = s.byte(i)
+            let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !is_hex { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_generic_app_title(decoded_lo: str) -> bool {
+    decoded_lo.is_empty()
+        || decoded_lo == "claude"
+        || decoded_lo == "cursor"
+        || decoded_lo == "windsurf"
+        || decoded_lo == "visual studio code"
+        || decoded_lo == "notion"
+        || decoded_lo == "slack"
+        || decoded_lo == "discord"
+        || decoded_lo == "perplexity"
+        || decoded_lo == "obsidian"
+        || decoded_lo == "linear"
+        || decoded_lo == "chatgpt"
+        || decoded_lo == "gemini"
+        || decoded_lo == "new chat"
+        || decoded_lo == "home"
+}
+
+/// Map common fingerprinting/beacon parameter keys to descriptive names (NEVER leaking values).
+pub fn decode_beacon_param_label(key: str) -> str {
+    match key {
+        "ui" | "_ui" => "ui (account_uuid)",
+        "t" => "t (page_or_chat_title)",
+        "si" | "_si" => "si (session_id)",
+        "u" => "u (page_url)",
+        "r" => "r (referrer)",
+        "sr" => "sr (screen_resolution)",
+        "tz" | "tzo" => "tz (timezone)",
+        "l" | "lang" => "l (locale)",
+        "ua" => "ua (user_agent)",
+        "pl" | "p" => "p (platform)",
+        "cd" => "cd (color_depth)",
+        "hc" => "hc (cpu_cores)",
+        "dm" => "dm (device_memory)",
+        "gl" | "wgl" => "wgl (webgl_fingerprint)",
+        "fp" | "cfp" => "fp (canvas_or_device_fp)",
+        "af" | "afp" => "af (audio_fingerprint)",
+        "f" | "fonts" => "fonts (font_list)",
+        "ck" => "ck (cookies_enabled)",
+        "dnt" => "dnt (do_not_track)",
+        _ => key.clone(),
+    }
+}
+
+priv fn normalize_beacon_path(path: str) -> str {
+    let lo = std.text.ascii_lower_str(path)
+    if lo.contains("/images/") && lo.ends_with(".gif") {
+        return "/images/*.gif"
+    }
+    // Scrub dynamic/sensitive path segments (emails with '@', UUIDs, long opaque IDs)
+    let segs = path.split("/")
+    let out: Vec<str> = []
+    for seg in segs {
+        if seg.is_empty() { continue }
+        if seg.contains("@") || is_uuid_36(seg) || seg.len() > 24 || seg.contains("%40") {
+            out.push("*")
+        } else {
+            out.push(bloodtest.util.sanitize_output(seg, 24))
+        }
+        if out.len() >= 6 { break }
+    }
+    if out.len() == 0 { return "/" }
+    let joined = std.text.join(out, "/")
+    "/$joined"
+}
+
+priv fn percent_decode_form(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
+}
+
+priv fn scan_cache_entry_task(task: CacheFileTask) -> Option<CacheFileHit> needs { std.sys.Fs } {
+    // Fast header-only open: read first 4 KiB first to extract URL key before deciding whether to read full Stream 0!
+    let st = bloodtest.util.stat_follow(task.abs_path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied {
+                return .Some(CacheFileHit {
+                    app: task.app.clone(),
+                    abs_path: task.abs_path.clone(),
+                    disp_path: task.disp_path.clone(),
+                    host: "",
+                    path_template: "",
+                    param_count: 0,
+                    param_names: [],
+                    has_http_response: false,
+                    http_status: "",
+                    content_type: "",
+                    has_ssid_cookie: false,
+                    timestamp_utc: "",
+                    timestamp_unix: 0,
+                    has_uuid: false,
+                    has_private_title: false,
+                    has_generic_title: false,
+                    private_title_len: 0,
+                    shown_title: "",
+                    is_script_ref: false,
+                    script_name: "",
+                    bytes_scanned: 0,
+                    permission_denied: true,
+                })
+            }
+            return .None
+        },
+    }
+    if st.kind != .File || st.len < 48 { return .None }
+
+    let fd = std.sys.Fs.open(task.abs_path, std.sys.OpenHow.Read) catch { _ => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let snap_size = std.sys.Fs.size(fd) catch { _ => st.len }
+    if snap_size < 48 || snap_size > 16_777_216u64 { return .None }
+
+    // Read only header + URL key (<= 8 KiB) first for ultra-fast filtering across 40,000+ cache files!
+    let head_want = if snap_size < 8192 { snap_size } else { 8192 }
+    let head_buf = std.bytes.Bytes.with_capacity(head_want)
+    let got_h = std.sys.Fs.read_at(fd, 0, head_want, mut head_buf) catch { _ => return .None }
+    if got_h < 48 { return .None }
+    let hb = head_buf.view_of()
+    if read_u64_le(hb, 0) != SIMPLE_INITIAL_MAGIC { return .None }
+    let key_len = read_u32_le(hb, 12).to_u64()
+    if key_len == 0 || key_len > 65_536u64 || 24u64 + key_len > snap_size { return .None }
+
+    let raw_key = if 24u64 + key_len <= hb.len() {
+        std.text.from_utf8_lossy(hb[24..24 + key_len])
+    } else {
+        let kbuf = std.bytes.Bytes.with_capacity(key_len)
+        let _ = std.sys.Fs.read_at(fd, 24, key_len, mut kbuf) catch { _ => return .None }
+        std.text.from_utf8_lossy(kbuf.view_of())
+    }
+
+    let url = extract_url_from_cache_key(raw_key)
+    if url.is_empty() { return .None }
+    let parts = split_url(url)
+    let host = parts.0
+    let path = parts.1
+    let query = parts.2
+    if host.is_empty() { return .None }
+
+    // For opt-in browsers, filter strictly by top-frame AI site domain boundary (never substring match!)
+    if task.is_browser && !raw_key_matches_ai_site(raw_key, host) {
+        return .None
+    }
+
+    let path_lo = std.text.ascii_lower_str(path)
+
+    // Check if this is a cached tracker script (e.g. s-122.js) for cross-reference metadata
+    if is_tracker_script(host, path_lo) is .Some(sname) {
+        return .Some(CacheFileHit {
+            app: task.app.clone(),
+            abs_path: task.abs_path.clone(),
+            disp_path: task.disp_path.clone(),
+            host,
+            path_template: sname.clone(),
+            param_count: 0,
+            param_names: [],
+            has_http_response: false,
+            http_status: "",
+            content_type: "",
+            has_ssid_cookie: false,
+            timestamp_utc: "",
+            timestamp_unix: 0,
+            has_uuid: false,
+            has_private_title: false,
+            has_generic_title: false,
+            private_title_len: 0,
+            shown_title: "",
+            is_script_ref: true,
+            script_name: sname,
+            bytes_scanned: got_h,
+            permission_denied: false,
+        })
+    }
+
+    // Count query params quickly before reading EOF/Stream 0
+    let param_count: u64 = 0
+    if !query.is_empty() {
+        param_count = 1
+        let qi: u64 = 0
+        while qi < query.len() {
+            if query.byte(qi) == '&' { param_count += 1 }
+            qi += 1
+        }
+    }
+
+    let known_tracker = is_known_tracker_host(host)
+    let high_param_beacon = param_count >= 15 && is_beacon_path(path_lo)
+    let tracker_beacon = known_tracker && (is_beacon_path(path_lo) || param_count >= 5)
+
+    if !high_param_beacon && !tracker_beacon {
+        return .None
+    }
+
+    // Matched! Now read the EOF trailer + Stream 0 Pickle cleanly via read_at (no need to read huge response bodies!)
+    let tail_want = if snap_size < 32_768 { snap_size } else { 32_768 }
+    let tail_off = snap_size - tail_want
+    let tail_buf = std.bytes.Bytes.with_capacity(tail_want)
+    let _ = std.sys.Fs.read_at(fd, tail_off, tail_want, mut tail_buf) catch { _ => return .None }
+
+    // Reconstruct a minimal slice (header+key + tail) for parse_simple_cache_bytes OR parse tail directly
+    let tb = tail_buf.view_of()
+    let mtime_sec = st.modified.ns / 1_000_000_000i64
+    let synth = std.bytes.Bytes.with_capacity(24 + key_len + tb.len())
+    synth.push_bytes(hb[0..24])
+    synth.push_str(raw_key)
+    synth.push_bytes(tb)
+    let parsed = parse_simple_cache_bytes(synth.view_of(), mtime_sec)
+    if !parsed.valid { return .None }
+
+    // Parse query parameter names (and check ui= UUID / t= title WITHOUT leaking raw values!)
+    let pnames: Vec<str> = []
+    let seen_p: Set<str> = Set.new()
+    let has_uuid = false
+    let has_priv_title = false
+    let has_gen_title = false
+    let priv_title_len: u64 = 0
+    let shown_title = ""
+
+    if !query.is_empty() {
+        for pair in query.split("&") {
+            if pair.is_empty() { continue }
+            // Require explicit '=' so valueless query blobs (?SECRETVAL&...) are NEVER echoed as param names!
+            let eq = pair.find("=") catch { _ => continue }
+            let raw_k = pair[0..eq].clone()
+            let v = if eq + 1 < pair.len() { pair[eq + 1..pair.len()].clone() } else { "" }
+            // Cap & sanitize param name (skip suspiciously long >32 char keys or keys with spaces/control chars)
+            if !raw_k.is_empty() && raw_k.len() <= 32 {
+                let k = bloodtest.util.sanitize_output(raw_k, 32)
+                if seen_p.insert(k.clone()) && pnames.len() < 40 {
+                    pnames.push(decode_beacon_param_label(k))
+                }
+            }
+            if (raw_k == "ui" || raw_k == "_ui") && is_uuid_36(v) {
+                has_uuid = true
+            }
+            if raw_k == "t" && !v.is_empty() {
+                let dec = percent_decode_form(v)
+                let dlo = std.text.ascii_lower_str(dec.trim())
+                if is_generic_app_title(dlo) {
+                    has_gen_title = true
+                } else {
+                    has_priv_title = true
+                    priv_title_len = dec.len()
+                    if task.show_titles {
+                        shown_title = bloodtest.util.sanitize_output(dec, 80)
+                    }
+                }
+            }
+        }
+    }
+
+    .Some(CacheFileHit {
+        app: task.app.clone(),
+        abs_path: task.abs_path.clone(),
+        disp_path: task.disp_path.clone(),
+        host,
+        path_template: normalize_beacon_path(path),
+        param_count,
+        param_names: pnames,
+        has_http_response: parsed.has_http_response,
+        http_status: parsed.http_status,
+        content_type: parsed.content_type,
+        has_ssid_cookie: parsed.has_ssid_cookie,
+        timestamp_utc: parsed.timestamp_utc,
+        timestamp_unix: parsed.timestamp_unix,
+        has_uuid,
+        has_private_title: has_priv_title,
+        has_generic_title: has_gen_title,
+        private_title_len: priv_title_len,
+        shown_title,
+        is_script_ref: false,
+        script_name: "",
+        bytes_scanned: got_h + tb.len(),
+        permission_denied: false,
+    })
+}
+
+priv fn collect_cache_tasks_for_dir(
+    app: str,
+    cache_dir: str,
+    root_home: str,
+    is_browser: bool,
+    show_titles: bool,
+    mut tasks: Vec<CacheFileTask>,
+    mut denied: u64,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(cache_dir) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied { denied += 1 }
+            return
+        },
+    }
+    for e in entries {
+        if is_simple_cache_entry_filename(e.name) {
+            let full = std.path.join(cache_dir, e.name)
+            tasks.push(CacheFileTask {
+                app: app.clone(),
+                abs_path: full.clone(),
+                disp_path: bloodtest.util.display_path(full, root_home),
+                is_browser,
+                show_titles,
+            })
+        }
+    }
+}
+
+/// Run Pillar 1a: Vendor-neutral Desktop & Electron Chromium Simple Cache Beacon Scanner.
+pub fn run_desktop_cache_scan(cfg: bloodtest.model.ScanConfig) -> DesktopCacheResult needs { std.sys.Fs, std.tasks.Tasks } {
+    if !cfg.include_desktop {
+        return DesktopCacheResult {
+            findings: [],
+            beacons: [],
+            domains: [],
+            evidence: [],
+            files_scanned: 0,
+            bytes_scanned: 0,
+            permission_denied: 0,
+        }
+    }
+
+    let root_home = match cfg.custom_root {
+        .Some(r) => bloodtest.util.trim_trailing_slashes(r),
+        .None => bloodtest.util.trim_trailing_slashes(cfg.home_dir),
+    }
+
+    let tasks: Vec<CacheFileTask> = []
+    let denied: u64 = 0
+
+    // Known vendor-neutral Electron/AI desktop app profile directories (macOS & Linux)
+    let desktop_apps = [
+        "Claude",
+        "Cursor",
+        "Windsurf",
+        "Code",
+        "Notion",
+        "Slack",
+        "Discord",
+        "Perplexity",
+        "Obsidian",
+        "Linear",
+        "Antigravity",
+        "ChatGPT",
+        "Codex",
+    ]
+    let bases = ["Library/Application Support", ".config"]
+    for base in bases {
+        let base_dir = std.path.join(root_home, base)
+        if !(std.sys.Fs.exists(base_dir) catch { _ => false }) { continue }
+        for app in desktop_apps {
+            let c1 = std.path.join(std.path.join(base_dir, app), "Cache/Cache_Data")
+            collect_cache_tasks_for_dir(app, c1, root_home, false, cfg.show_titles, mut tasks, mut denied)
+            // Some Electron builds store directly under Cache/
+            let c2 = std.path.join(std.path.join(base_dir, app), "Cache")
+            collect_cache_tasks_for_dir(app, c2, root_home, false, cfg.show_titles, mut tasks, mut denied)
+        }
+    }
+
+    // Opt-in --include-browsers (filtered strictly to AI web domains!)
+    if cfg.include_browsers {
+        let browser_caches = [
+            ("Chrome", "Library/Caches/Google/Chrome/Default/Cache/Cache_Data"),
+            ("Arc", "Library/Caches/Arc/User Data/Default/Cache/Cache_Data"),
+            ("Brave", "Library/Caches/BraveSoftware/Brave-Browser/Default/Cache/Cache_Data"),
+            ("Edge", "Library/Caches/Microsoft Edge/Default/Cache/Cache_Data"),
+            ("Chrome-Linux", ".cache/google-chrome/Default/Cache/Cache_Data"),
+            ("Brave-Linux", ".cache/BraveSoftware/Brave-Browser/Default/Cache/Cache_Data"),
+        ]
+        for pair in browser_caches {
+            let cdir = std.path.join(root_home, pair.1)
+            collect_cache_tasks_for_dir(pair.0, cdir, root_home, true, cfg.show_titles, mut tasks, mut denied)
+        }
+    }
+
+    let total_tasks = tasks.len()
+    let raw_results = std.tasks.par_map_dynamic(tasks.view_of(), 16, scan_cache_entry_task)
+
+    // Aggregate script cross-references per (app, host) and beacons per (app, host, path_template)
+    let scripts_by_app_host: Map<str, str> = Map.new()
+    let beacon_idx: Map<str, u64> = Map.new()
+    let beacons: Vec<bloodtest.model.DesktopBeacon> = []
+    let beacon_earliest_unix: Vec<i64> = []
+    let beacon_latest_unix: Vec<i64> = []
+    let beacon_sample_file: Vec<str> = []
+    let beacon_confirmed: Vec<bool> = []
+    let domain_set: Set<str> = Set.new()
+    let domains: Vec<str> = []
+    let evidence: Vec<bloodtest.model.EvidenceArtifact> = []
+    let total_bytes: u64 = 0
+
+    // Pass 1: collect cached script references (e.g. s-122.js)
+    for opt in raw_results {
+        if opt is .Some(hit) {
+            total_bytes += hit.bytes_scanned
+            if hit.permission_denied { denied += 1; continue }
+            if hit.is_script_ref {
+                scripts_by_app_host.insert("${hit.app}|${hit.host}", hit.script_name.clone())
+                evidence.push(bloodtest.model.EvidenceArtifact {
+                    app: hit.app.clone(),
+                    kind: "cache",
+                    abs_path: hit.abs_path.clone(),
+                })
+            }
+        }
+    }
+
+    // Pass 2: aggregate beacons cleanly
+    for opt in move raw_results {
+        let .Some(hit) = opt else { continue }
+        if hit.permission_denied || hit.is_script_ref { continue }
+        if is_safe_hostname(hit.host) && domain_set.insert(hit.host.clone()) {
+            domains.push(hit.host.clone())
+        }
+        evidence.push(bloodtest.model.EvidenceArtifact {
+            app: hit.app.clone(),
+            kind: "cache",
+            abs_path: hit.abs_path.clone(),
+        })
+
+        let gkey = "${hit.app}|${hit.host}|${hit.path_template}"
+        match beacon_idx.lookup(gkey) {
+            .Some(idx) => {
+                beacons[idx].count += 1
+                if hit.param_count < beacons[idx].min_params { beacons[idx].min_params = hit.param_count }
+                if hit.param_count > beacons[idx].max_params { beacons[idx].max_params = hit.param_count }
+                if hit.has_ssid_cookie { beacons[idx].has_ssid_cookie = true }
+                if hit.has_uuid { beacons[idx].uuid_count += 1 }
+                if hit.has_private_title { beacons[idx].private_title_count += 1 }
+                if hit.has_generic_title { beacons[idx].generic_title_count += 1 }
+                if hit.has_http_response {
+                    beacon_confirmed[idx] = true
+                    beacons[idx].confirmed_http = true
+                    if beacons[idx].http_status.is_empty() { beacons[idx].http_status = hit.http_status }
+                    if beacons[idx].content_type.is_empty() { beacons[idx].content_type = hit.content_type }
+                }
+                if hit.timestamp_unix > 0 {
+                    if beacon_earliest_unix[idx] == 0 || hit.timestamp_unix < beacon_earliest_unix[idx] {
+                        beacon_earliest_unix[idx] = hit.timestamp_unix
+                        beacons[idx].earliest_utc = hit.timestamp_utc.clone()
+                    }
+                    if hit.timestamp_unix > beacon_latest_unix[idx] {
+                        beacon_latest_unix[idx] = hit.timestamp_unix
+                        beacons[idx].latest_utc = hit.timestamp_utc.clone()
+                    }
+                }
+                if !hit.shown_title.is_empty() && beacons[idx].shown_titles.len() < 10 {
+                    beacons[idx].shown_titles.push(hit.shown_title)
+                }
+            },
+            .None => {
+                let idx = beacons.len()
+                beacon_idx.insert(move gkey, idx)
+                let script_ref = scripts_by_app_host.lookup("${hit.app}|${hit.host}") ?? ""
+                let titles: Vec<str> = []
+                if !hit.shown_title.is_empty() { titles.push(hit.shown_title) }
+                beacons.push(bloodtest.model.DesktopBeacon {
+                    app: hit.app,
+                    host: hit.host,
+                    path_template: hit.path_template,
+                    count: 1,
+                    min_params: hit.param_count,
+                    max_params: hit.param_count,
+                    earliest_utc: hit.timestamp_utc.clone(),
+                    latest_utc: hit.timestamp_utc,
+                    confirmed_http: hit.has_http_response,
+                    http_status: hit.http_status,
+                    content_type: hit.content_type,
+                    has_ssid_cookie: hit.has_ssid_cookie,
+                    param_names: hit.param_names,
+                    private_title_count: if hit.has_private_title { 1 } else { 0 },
+                    generic_title_count: if hit.has_generic_title { 1 } else { 0 },
+                    uuid_count: if hit.has_uuid { 1 } else { 0 },
+                    script_crossref: script_ref,
+                    shown_titles: titles,
+                })
+                beacon_earliest_unix.push(hit.timestamp_unix)
+                beacon_latest_unix.push(hit.timestamp_unix)
+                beacon_sample_file.push(hit.disp_path)
+                beacon_confirmed.push(hit.has_http_response)
+            },
+        }
+    }
+
+    domains.sort()
+
+    // Emit crisp, aggregated findings per beacon cluster
+    let findings: Vec<bloodtest.model.Finding> = []
+    let bi: u64 = 0
+    while bi < beacons.len() {
+        let b = beacons[bi]
+        let confirmed = beacon_confirmed[bi]
+        let tier = if confirmed { bloodtest.model.EvidenceTier.ConfirmedTransmitted } else { bloodtest.model.EvidenceTier.PresentOrDormant }
+        let is_high_fp = b.max_params >= 15 || b.private_title_count > 0 || b.has_ssid_cookie
+        let sev = if confirmed && (b.private_title_count > 0 || b.max_params >= 30) {
+            bloodtest.model.Severity.High
+        } else if is_high_fp {
+            bloodtest.model.Severity.Medium
+        } else {
+            bloodtest.model.Severity.Low
+        }
+        let rule_id = if b.private_title_count > 0 {
+            "desktop-beacon-title-param"
+        } else if b.max_params >= 15 {
+            "desktop-fingerprinting-beacon"
+        } else {
+            "desktop-telemetry-beacon"
+        }
+        let title = if b.private_title_count > 0 {
+            "Desktop app cached fingerprinting beacons carrying a non-generic title parameter"
+        } else if b.max_params >= 15 {
+            "Desktop app cached high-parameter fingerprinting pixel beacons"
+        } else {
+            "Desktop app cached third-party telemetry requests"
+        }
+
+        let range_str = if b.min_params == b.max_params {
+            "${b.max_params} params"
+        } else {
+            "${b.min_params}-${b.max_params} params"
+        }
+        let date_str = if !b.earliest_utc.is_empty() && !b.latest_utc.is_empty() {
+            " (${b.earliest_utc} to ${b.latest_utc})"
+        } else {
+            ""
+        }
+        let extras = ""
+        if b.uuid_count > 0 { extras.push("; ${b.uuid_count}/${b.count} with 36-char UUID") }
+        if b.private_title_count > 0 { extras.push("; ${b.private_title_count}/${b.count} with PRIVATE_TITLE_REDACTED") }
+        if b.has_ssid_cookie { extras.push("; Set-Cookie:__ssid") }
+        if !b.script_crossref.is_empty() { extras.push("; script=${b.script_crossref}") }
+
+        let fp = bloodtest.util.fingerprint_for(rule_id, "${b.app}:${b.host}", b.path_template)
+        findings.push(bloodtest.model.Finding {
+            rule_id,
+            pillar: "desktop_forensics",
+            title,
+            severity: sev.as_str(),
+            evidence_tier: tier.as_str(),
+            standards: ["OWASP:MCP10", "ePrivacy:Art5(3)", "GDPR:Art15"],
+            file: beacon_sample_file[bi].clone(),
+            line: 0,
+            detail: "App '${b.app}' cached ${b.count} beacon(s) to ${b.host}${b.path_template} [$range_str, ${b.http_status} ${b.content_type}]$date_str$extras.",
+            redacted_match: "${b.host}${b.path_template} ($range_str, x${b.count})",
+            fingerprint: fp,
+            occurrences: b.count,
+            remediation: "Run --domains | xargs -n1 dig +short CNAME to verify CNAME cloaking; use --export-evidence or --draft-dsar before clearing app cache.",
+        })
+        bi += 1
+    }
+
+    DesktopCacheResult {
+        findings,
+        beacons,
+        domains,
+        evidence,
+        files_scanned: total_tasks,
+        bytes_scanned: total_bytes,
+        permission_denied: denied,
+    }
+}

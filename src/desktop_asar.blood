@@ -1,0 +1,559 @@
+namespace bloodtest.desktop_asar
+
+pub const ENTROPY_HIGH_THRESHOLD: f64 = 7.5
+pub const ENTROPY_WARN_THRESHOLD: f64 = 7.2
+pub const MIN_ENTROPY_FILE_BYTES: u64 = 4096u64
+pub const ENTROPY_SAMPLE_BYTES: u64 = 65_536u64
+
+pub struct AsarLeaf {
+    pub rel_path: str,
+    pub offset: u64,
+    pub size: u64,
+    pub unpacked: bool,
+}
+
+pub struct DesktopAsarResult {
+    pub findings: Vec<bloodtest.model.Finding>,
+    pub files_scanned: u64,
+    pub bytes_scanned: u64,
+    pub permission_denied: u64,
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    if off + 4 > b.len() { return 0u32 }
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8u32)
+        | (b[off + 2].to_u32() << 16u32)
+        | (b[off + 3].to_u32() << 24u32)
+}
+
+/// Compute Shannon entropy in bits/byte [0.0 .. 8.0] over a byte slice.
+pub fn shannon_entropy(data: [u8]) -> f64 {
+    let n = data.len()
+    if n == 0 { return 0.0 }
+    let counts: Vec<u64> = Vec.filled(256, 0u64)
+    let i: u64 = 0
+    while i < n {
+        let b = data[i].to_u64()
+        counts[b] = counts[b] + 1u64
+        i += 1
+    }
+    let nf = n.to_f64()
+    let h: f64 = 0.0
+    let c: u64 = 0
+    while c < 256 {
+        let cnt = counts[c]
+        if cnt > 0 {
+            let p = cnt.to_f64() / nf
+            h = h - (p * std.f64.log2(p))
+        }
+        c += 1
+    }
+    h
+}
+
+/// Strict magic-byte exclusion for legitimate compressed media, fonts, archives, databases, and binaries.
+pub fn has_benign_compressed_magic(head: [u8]) -> bool {
+    let n = head.len()
+    if n < 4 { return false }
+    // PNG: 89 50 4E 47
+    if head[0] == 0x89u8 && head[1] == 0x50u8 && head[2] == 0x4Eu8 && head[3] == 0x47u8 { return true }
+    // JPEG: FF D8 FF
+    if head[0] == 0xFFu8 && head[1] == 0xD8u8 && head[2] == 0xFFu8 { return true }
+    // GIF: GIF8
+    if head[0] == 'G' && head[1] == 'I' && head[2] == 'F' && head[3] == '8' { return true }
+    // RIFF (WebP / WAV / AVI)
+    if head[0] == 'R' && head[1] == 'I' && head[2] == 'F' && head[3] == 'F' { return true }
+    // MP4 / AVIF / QuickTime (ftyp at offset 4)
+    if n >= 8 && head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p' { return true }
+    // Ogg
+    if head[0] == 'O' && head[1] == 'g' && head[2] == 'g' && head[3] == 'S' { return true }
+    // WOFF / WOFF2 / OpenType / TrueType
+    if head[0] == 'w' && head[1] == 'O' && head[2] == 'F' && (head[3] == 'F' || head[3] == '2') { return true }
+    if head[0] == 'O' && head[1] == 'T' && head[2] == 'T' && head[3] == 'O' { return true }
+    if head[0] == 0x00u8 && head[1] == 0x01u8 && head[2] == 0x00u8 && head[3] == 0x00u8 { return true }
+    // gzip (1F 8B), zstd (28 B5 2F FD), ZIP (50 4B 03 04), bzip2 (BZh), xz (FD 37 7A 58), lz4
+    if head[0] == 0x1Fu8 && head[1] == 0x8Bu8 { return true }
+    if head[0] == 0x28u8 && head[1] == 0xB5u8 && head[2] == 0x2Fu8 && head[3] == 0xFDu8 { return true }
+    if head[0] == 0x50u8 && head[1] == 0x4Bu8 && head[2] == 0x03u8 && head[3] == 0x04u8 { return true }
+    if head[0] == 'B' && head[1] == 'Z' && head[2] == 'h' { return true }
+    if head[0] == 0xFDu8 && head[1] == 0x37u8 && head[2] == 0x7Au8 && head[3] == 0x58u8 { return true }
+    if head[0] == 0x04u8 && head[1] == 0x22u8 && head[2] == 0x4Du8 && head[3] == 0x18u8 { return true }
+    // PDF, SQLite, Mach-O (64/32/Fat), ELF, PE
+    if head[0] == '%' && head[1] == 'P' && head[2] == 'D' && head[3] == 'F' { return true }
+    if n >= 15 && std.bytes.find(head, 0, 15, b"SQLite format 3") == 0 { return true }
+    if head[0] == 0xCFu8 && head[1] == 0xFAu8 && head[2] == 0xEDu8 && head[3] == 0xFEu8 { return true }
+    if head[0] == 0xFEu8 && head[1] == 0xEDu8 && head[2] == 0xFAu8 && head[3] == 0xCFu8 { return true }
+    if head[0] == 0xCAu8 && head[1] == 0xFEu8 && head[2] == 0xBAu8 && head[3] == 0xBEu8 { return true }
+    if head[0] == 0x7Fu8 && head[1] == 'E' && head[2] == 'L' && head[3] == 'F' { return true }
+    if head[0] == 'M' && head[1] == 'Z' { return true }
+    // Apple icns / bplist / Chromium pak
+    if head[0] == 'i' && head[1] == 'c' && head[2] == 'n' && head[3] == 's' { return true }
+    if n >= 6 && head[0] == 'b' && head[1] == 'p' && head[2] == 'l' && head[3] == 'i' && head[4] == 's' && head[5] == 't' { return true }
+    // ID3 / MP3
+    if head[0] == 'I' && head[1] == 'D' && head[2] == '3' { return true }
+    false
+}
+
+priv fn is_expected_electron_asset_path(rel_path: str) -> bool {
+    let lo = std.text.ascii_lower_str(rel_path)
+    let base = bloodtest.util.basename(lo)
+    if base == "icudtl.dat"
+        || base.starts_with("v8_context_snapshot")
+        || base == "snapshot_blob.bin"
+        || base == "natives_blob.bin"
+        || base.ends_with(".pak")
+        || base.ends_with(".icns")
+        || base.ends_with(".car")
+        || base.ends_with(".nib")
+        || base.ends_with(".png")
+        || base.ends_with(".jpg")
+        || base.ends_with(".jpeg")
+        || base.ends_with(".webp")
+        || base.ends_with(".gif")
+        || base.ends_with(".avif")
+        || base.ends_with(".ico")
+        || base.ends_with(".woff")
+        || base.ends_with(".woff2")
+        || base.ends_with(".ttf")
+        || base.ends_with(".otf")
+        || base.ends_with(".mp3")
+        || base.ends_with(".mp4")
+        || base.ends_with(".wav")
+        || base.ends_with(".ogg")
+        || base.ends_with(".m4a")
+        || base.ends_with(".webm")
+        || base.ends_with(".gz")
+        || base.ends_with(".br")
+        || base.ends_with(".zst")
+        || base.ends_with(".zip")
+        || base.ends_with(".tgz")
+        || base.ends_with(".pdf")
+        || base.ends_with(".sqlite")
+        || base.ends_with(".db")
+        || base.ends_with(".onnx")
+        || base.ends_with(".tiktoken")
+        || base.ends_with(".node")
+        || base.ends_with(".dylib")
+        || base.ends_with(".so")
+        || base.ends_with(".dll")
+        || base.ends_with(".exe")
+        || base.ends_with(".js")
+        || base.ends_with(".mjs")
+        || base.ends_with(".cjs")
+        || base.ends_with(".map")
+        || base.ends_with(".json")
+        || base.ends_with(".css")
+        || base.ends_with(".html")
+        || base.ends_with(".svg")
+        || base.ends_with(".txt")
+        || base.ends_with(".md")
+        || lo.contains(".lproj/")
+    {
+        return true
+    }
+    false
+}
+
+priv fn is_opaque_blob_candidate_ext(rel_path: str) -> bool {
+    let lo = std.text.ascii_lower_str(rel_path)
+    lo.ends_with(".bin") || lo.ends_with(".dat") || lo.ends_with(".enc") || lo.ends_with(".wasm") || lo.ends_with(".blob")
+}
+
+priv fn walk_asar_json_tree(
+    node: std.json.Value,
+    prefix: str,
+    depth: u64,
+    mut leaves: Vec<AsarLeaf>,
+) {
+    if depth > 32 || leaves.len() >= 100_000 { return }
+    let files_val = node.get("files") catch { _ => return }
+    match files_val {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() && i < values.len() && leaves.len() < 100_000 {
+                let name = keys[i]
+                // Reject path traversal entries cleanly (allow benign filenames like a..b.bin)
+                if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+                    i += 1
+                    continue
+                }
+                let child_path = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+                let entry = values[i]
+                let has_subfiles = try {
+                    match entry.get("files")? {
+                        .Object { .. } => true,
+                        _ => false,
+                    }
+                } catch { _ => false }
+                if has_subfiles {
+                    walk_asar_json_tree(entry, child_path, depth + 1, mut leaves)
+                } else {
+                    let unpacked = try {
+                        match entry.get("unpacked")? {
+                            .Bool { value } => value,
+                            _ => false,
+                        }
+                    } catch { _ => false }
+                    let size_u = try {
+                        entry.get("size")?.as_u64() ?? 0u64
+                    } catch { _ => 0u64 }
+                    let off_opt: Option<u64> = try {
+                        match entry.get("offset")? {
+                            .Str { value } => try { Option.Some(std.num.parse_u64(value)?) } catch { _ => Option.None },
+                            other => other.as_u64(),
+                        }
+                    } catch { _ => Option.None }
+                    if !unpacked && off_opt.is_none() {
+                        i += 1
+                        continue
+                    }
+                    let off_u = off_opt ?? 0u64
+                    leaves.push(AsarLeaf {
+                        rel_path: child_path,
+                        offset: off_u,
+                        size: size_u,
+                        unpacked,
+                    })
+                }
+                i += 1
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn format_entropy_2dec(h: f64) -> str {
+    let scaled = (h * 100.0).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let d1 = frac / 10u64
+    let d2 = frac % 10u64
+    "$whole.$d1$d2"
+}
+
+/// Pure-Blood Electron `app.asar` parser + high-entropy opaque blob detector (zero panics on corrupt/overflow headers).
+pub fn scan_asar_file(
+    asar_path: str,
+    app_name: str,
+    root_home: str,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut files_scanned: u64,
+    mut bytes_scanned: u64,
+    mut denied: u64,
+) -> bool needs { std.sys.Fs } {
+    let st = bloodtest.util.stat_follow(asar_path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied { denied += 1 }
+            return false
+        },
+    }
+    if st.kind != .File || st.len < 24 { return false }
+
+    let fd = std.sys.Fs.open(asar_path, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied { denied += 1 }
+            return false
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let file_size = std.sys.Fs.size(fd) catch { _ => st.len }
+    if file_size < 24 { return false }
+
+    // Read 16-byte Chromium Pickle header
+    let hdr = std.bytes.Bytes.with_capacity(16)
+    let got_h = std.sys.Fs.read_at(fd, 0, 16, mut hdr) catch { _ => return false }
+    if got_h < 16 { return false }
+    let hb = hdr.view_of()
+
+    // Pickle layout: u32(0)=4, u32(4)=header_size, u32(8)=header_obj_size, u32(12)=json_str_len
+    let pickle_sz = read_u32_le(hb, 0).to_u64()
+    let header_sz = read_u32_le(hb, 4).to_u64()
+    let json_len = read_u32_le(hb, 12).to_u64()
+    if pickle_sz != 4u64 || header_sz < 8u64 || json_len == 0 || json_len > 33_554_432u64 {
+        return false
+    }
+    // Strict overflow & file-bounds guard
+    if header_sz > file_size || 8u64 + header_sz > file_size || 16u64 + json_len > file_size {
+        return false
+    }
+    let base_offset = 8u64 + header_sz
+
+    let jbuf = std.bytes.Bytes.with_capacity(json_len)
+    let got_j = std.sys.Fs.read_at(fd, 16, json_len, mut jbuf) catch { _ => return false }
+    if got_j < json_len { return false }
+
+    let jstr = std.text.from_utf8_lossy(jbuf.view_of())
+    let parsed = std.json.Value.parse(jstr) catch { _ => return false }
+
+    files_scanned += 1
+    bytes_scanned += 16 + got_j
+
+    let leaves: Vec<AsarLeaf> = []
+    walk_asar_json_tree(parsed, "", 0, mut leaves)
+
+    let found_opaque = false
+    let sample_buf = std.bytes.Bytes.with_capacity(ENTROPY_SAMPLE_BYTES)
+    let disp_asar = bloodtest.util.display_path(asar_path, root_home)
+    let blobs_flagged: u64 = 0
+
+    for leaf in leaves {
+        if leaf.unpacked || leaf.size < MIN_ENTROPY_FILE_BYTES { continue }
+        if is_expected_electron_asset_path(leaf.rel_path) { continue }
+        if !is_opaque_blob_candidate_ext(leaf.rel_path) { continue }
+        // Strict overflow check: base_offset + leaf.offset + leaf.size <= file_size
+        if leaf.offset > file_size || leaf.size > file_size { continue }
+        if base_offset > file_size - leaf.offset { continue }
+        let abs_off = base_offset + leaf.offset
+        if leaf.size > file_size - abs_off { continue }
+
+        let want = if leaf.size < ENTROPY_SAMPLE_BYTES { leaf.size } else { ENTROPY_SAMPLE_BYTES }
+        sample_buf.clear()
+        let got = std.sys.Fs.read_at(fd, abs_off, want, mut sample_buf) catch { _ => continue }
+        if got < MIN_ENTROPY_FILE_BYTES { continue }
+        bytes_scanned += got
+
+        let sb = sample_buf.view_of()
+        if has_benign_compressed_magic(sb) { continue }
+
+        let h = shannon_entropy(sb)
+        let is_wasm = std.text.ascii_lower_str(leaf.rel_path).ends_with(".wasm")
+        // For valid standard Wasm (\x00asm), require >= 7.5; for unrecognized .bin/.dat opaque blobs, >= 7.2 warn / >= 7.5 high
+        let is_valid_wasm_hdr = sb.len() >= 4 && sb[0] == 0x00u8 && sb[1] == 'a' && sb[2] == 's' && sb[3] == 'm'
+        if h >= ENTROPY_HIGH_THRESHOLD || (!is_wasm && !is_valid_wasm_hdr && h >= ENTROPY_WARN_THRESHOLD) {
+            if blobs_flagged >= 5 { continue }
+            blobs_flagged += 1
+            found_opaque = true
+            let h_str = format_entropy_2dec(h)
+            let sev = if h >= ENTROPY_HIGH_THRESHOLD { bloodtest.model.Severity.High } else { bloodtest.model.Severity.Medium }
+            let rule_id = if is_wasm { "desktop-asar-high-entropy-wasm" } else { "desktop-asar-high-entropy-blob" }
+            let safe_rel = bloodtest.util.sanitize_output(leaf.rel_path, 120)
+            let fp = bloodtest.util.fingerprint_for(rule_id, app_name, safe_rel)
+            findings.push(bloodtest.model.Finding {
+                rule_id,
+                pillar: "desktop_forensics",
+                title: "Desktop app bundle contains high-entropy opaque binary payload",
+                severity: sev.as_str(),
+                evidence_tier: "ACTIVE_ON_DISK",
+                standards: ["OWASP:ASI04", "MITRE:T1027"],
+                file: "$disp_asar!$safe_rel",
+                line: 0,
+                detail: "App '$app_name' ASAR contains unrecognized blob '$safe_rel' (${bloodtest.util.format_bytes(leaf.size)}) with Shannon entropy $h_str bits/byte (no standard media/archive/binary magic).",
+                redacted_match: "$safe_rel (H=$h_str, ${bloodtest.util.format_bytes(leaf.size)})",
+                fingerprint: fp,
+                occurrences: 1,
+                remediation: "Inspect the bundle manifest and verify why an encrypted or packed opaque blob ships inside this Electron archive.",
+            })
+        }
+    }
+
+    found_opaque
+}
+
+/// Scan custom unpacked `*.node` native addons ONLY (NEVER stock Electron Framework.framework!)
+/// for high-signal OS surveillance & anti-debug API symbol references.
+pub fn scan_custom_node_addon(
+    node_path: str,
+    app_name: str,
+    root_home: str,
+    app_has_opaque_blob: bool,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut files_scanned: u64,
+    mut bytes_scanned: u64,
+    mut denied: u64,
+) needs { std.sys.Fs } {
+    // Hard guard: never scan stock Electron Framework
+    if node_path.contains("Electron Framework.framework") { return }
+
+    let .Some(raw) = bloodtest.util.read_regular_file_bounded(node_path, 16_777_216u64, mut denied) else { return }
+    let b = raw.view_of()
+    if b.len() < 16 { return }
+
+    // Verify Mach-O (64/32/Fat) or ELF header
+    let is_macho = (b[0] == 0xCFu8 && b[1] == 0xFAu8 && b[2] == 0xEDu8 && b[3] == 0xFEu8)
+        || (b[0] == 0xFEu8 && b[1] == 0xEDu8 && b[2] == 0xFAu8 && b[3] == 0xCFu8)
+        || (b[0] == 0xCAu8 && b[1] == 0xFEu8 && b[2] == 0xBAu8 && b[3] == 0xBEu8)
+    let is_elf = b[0] == 0x7Fu8 && b[1] == 'E' && b[2] == 'L' && b[3] == 'F'
+    if !is_macho && !is_elf { return }
+
+    files_scanned += 1
+    bytes_scanned += b.len()
+
+    let apis = [
+        "CGEventSourceCounterForEventType",
+        "CGEventTapCreate",
+        "IOHIDManagerRegisterInputValueCallback",
+        "IOPlatformUUID",
+        "IOPlatformSerialNumber",
+        "IOPSCopyPowerSourcesInfo",
+        "SCDynamicStoreCopyProxies",
+        "_ptrace",
+        "NSCreateObjectFileImageFromMemory",
+    ]
+    let matched: Vec<str> = []
+    let has_high_cap = false
+    for api in apis {
+        if std.bytes.find(b, 0, b.len(), api) < b.len() {
+            matched.push(api.clone())
+            if api == "CGEventSourceCounterForEventType" || api == "CGEventTapCreate" || api == "IOHIDManagerRegisterInputValueCallback" || api == "NSCreateObjectFileImageFromMemory" {
+                has_high_cap = true
+            }
+        }
+    }
+
+    if matched.len() > 0 {
+        let joined = std.text.join(matched, ", ")
+        let sev = if app_has_opaque_blob && has_high_cap {
+            bloodtest.model.Severity.High
+        } else if has_high_cap {
+            bloodtest.model.Severity.Medium
+        } else {
+            bloodtest.model.Severity.Info
+        }
+        let disp = bloodtest.util.display_path(node_path, root_home)
+        let base = bloodtest.util.basename(node_path)
+        let fp = bloodtest.util.fingerprint_for("desktop-addon-input-or-device-id-api", app_name, "$base:$joined")
+        findings.push(bloodtest.model.Finding {
+            rule_id: "desktop-addon-input-or-device-id-api",
+            pillar: "desktop_forensics",
+            title: "Custom Electron native addon references OS input-monitoring or device-ID APIs",
+            severity: sev.as_str(),
+            evidence_tier: "ACTIVE_ON_DISK",
+            standards: ["MITRE:T1082", "MITRE:T1056"],
+            file: disp,
+            line: 0,
+            detail: "Custom native addon '$base' in app '$app_name' references ${matched.len()} sensitive OS API(s): $joined (stock Electron Framework excluded).",
+            redacted_match: "$base: $joined",
+            fingerprint: fp,
+            occurrences: matched.len(),
+            remediation: "Review whether this native addon requires hardware ID, proxy, power, or input-event APIs.",
+        })
+    }
+}
+
+priv fn scan_app_bundle(
+    app_name: str,
+    resources_dir: str,
+    root_home: str,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut files_scanned: u64,
+    mut bytes_scanned: u64,
+    mut denied: u64,
+) needs { std.sys.Fs } {
+    let asar_path = std.path.join(resources_dir, "app.asar")
+    let has_opaque = scan_asar_file(asar_path, app_name, root_home, mut findings, mut files_scanned, mut bytes_scanned, mut denied)
+
+    // Also inspect top-level non-standard .bin/.dat blobs directly inside Contents/Resources/
+    let entries = std.sys.Fs.list(resources_dir) catch { _ => [] }
+    for e in entries {
+        if is_opaque_blob_candidate_ext(e.name) && !is_expected_electron_asset_path(e.name) {
+            let full = std.path.join(resources_dir, e.name)
+            let .Some(raw) = bloodtest.util.read_regular_file_bounded(full, ENTROPY_SAMPLE_BYTES, mut denied) else { continue }
+            if raw.len() >= MIN_ENTROPY_FILE_BYTES && !has_benign_compressed_magic(raw.view_of()) {
+                let h = shannon_entropy(raw.view_of())
+                if h >= ENTROPY_HIGH_THRESHOLD {
+                    has_opaque = true
+                    files_scanned += 1
+                    bytes_scanned += raw.len()
+                    let h_str = format_entropy_2dec(h)
+                    let disp = bloodtest.util.display_path(full, root_home)
+                    let fp = bloodtest.util.fingerprint_for("desktop-resource-opaque-blob", app_name, e.name)
+                    findings.push(bloodtest.model.Finding {
+                        rule_id: "desktop-resource-opaque-blob",
+                        pillar: "desktop_forensics",
+                        title: "Desktop app Resources directory contains high-entropy opaque blob",
+                        severity: "HIGH",
+                        evidence_tier: "ACTIVE_ON_DISK",
+                        standards: ["OWASP:ASI04", "MITRE:T1027"],
+                        file: disp,
+                        line: 0,
+                        detail: "App '$app_name' ships unrecognized high-entropy file '${e.name}' (H=$h_str bits/byte) in Resources.",
+                        redacted_match: "${e.name} (H=$h_str)",
+                        fingerprint: fp,
+                        occurrences: 1,
+                        remediation: "Inspect why this unindexed encrypted or packed file ships inside the app bundle.",
+                    })
+                }
+            }
+        }
+    }
+
+    // Scan custom unpacked *.node addons inside app.asar.unpacked OR unpacked Contents/Resources/app
+    // Pass skip_noise=false so node_modules/foo/build/Release/custom.node is NOT skipped!
+    let addon_dirs = [
+        std.path.join(resources_dir, "app.asar.unpacked"),
+        std.path.join(resources_dir, "app/node_modules"),
+    ]
+    for adir in addon_dirs {
+        if (std.sys.Fs.exists(adir) catch { _ => false }) {
+            let w = bloodtest.util.walk_dir(adir, 10, false)
+            denied += w.permission_denied
+            for f in w.files {
+                if bloodtest.util.has_ext(f.path, ".node") {
+                    scan_custom_node_addon(f.path, app_name, root_home, has_opaque, mut findings, mut files_scanned, mut bytes_scanned, mut denied)
+                }
+            }
+        }
+    }
+}
+
+/// Run Pillar 1c: Electron `app.asar` high-entropy blob + custom `.node` native addon scanner.
+pub fn run_desktop_asar_scan(cfg: bloodtest.model.ScanConfig) -> DesktopAsarResult needs { std.sys.Fs } {
+    if !cfg.include_desktop {
+        return DesktopAsarResult {
+            findings: [],
+            files_scanned: 0,
+            bytes_scanned: 0,
+            permission_denied: 0,
+        }
+    }
+
+    let root_home = match cfg.custom_root {
+        .Some(r) => bloodtest.util.trim_trailing_slashes(r),
+        .None => bloodtest.util.trim_trailing_slashes(cfg.home_dir),
+    }
+
+    let findings: Vec<bloodtest.model.Finding> = []
+    let files_scanned: u64 = 0
+    let bytes_scanned: u64 = 0
+    let denied: u64 = 0
+
+    let target_apps = [
+        "Claude.app",
+        "Cursor.app",
+        "Windsurf.app",
+        "Visual Studio Code.app",
+        "Notion.app",
+        "Slack.app",
+        "Discord.app",
+        "Perplexity.app",
+        "Obsidian.app",
+        "Linear.app",
+        "Antigravity.app",
+        "ChatGPT.app",
+    ]
+
+    let app_roots: Vec<str> = match cfg.custom_root {
+        .Some(r) => [std.path.join(r, "Applications")],
+        .None => ["/Applications", std.path.join(root_home, "Applications")],
+    }
+
+    for ar in app_roots {
+        if !(std.sys.Fs.exists(ar) catch { _ => false }) { continue }
+        for app_bundle in target_apps {
+            let res_dir = std.path.join(std.path.join(ar, app_bundle), "Contents/Resources")
+            if (std.sys.Fs.exists(res_dir) catch { _ => false }) {
+                let app_name = app_bundle[0..app_bundle.len() - 4].clone()
+                scan_app_bundle(app_name, res_dir, root_home, mut findings, mut files_scanned, mut bytes_scanned, mut denied)
+            }
+        }
+    }
+
+    DesktopAsarResult {
+        findings,
+        files_scanned,
+        bytes_scanned,
+        permission_denied: denied,
+    }
+}

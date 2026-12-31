@@ -210,10 +210,16 @@ test "end-to-end synthetic root scan, JSON roundtrip, diff drift, and valid SARI
             workspace_dir: root.clone(),
             custom_root: .Some(root.clone()),
             include_transcripts: true,
+            include_desktop: true,
+            include_browsers: false,
+            show_titles: false,
             include_posture: false,
             output_json: false,
             output_sarif: false,
+            output_domains: false,
             diff_path: .None,
+            export_evidence_dir: .None,
+            draft_dsar_dir: .None,
             no_color: true,
             fail_on: .High,
             fail_on_evidence: .None,
@@ -330,4 +336,342 @@ test "adversarial probe regressions: DB @-password, CSS sk-proj FP, MCP secret s
     let sf: Vec<bloodtest.model.Finding> = []
     bloodtest.agentic.scan_instruction_content(shasum_md, "SKILL.md", mut sf)
     assert sf.len() == 0
+}
+
+priv fn push_varint(mut b: std.bytes.Bytes, v: u64) {
+    let x = v
+    loop {
+        let byte = (x & 0x7Fu64).to_u8()
+        x = x >> 7u64
+        if x != 0 {
+            b.push_byte(byte | 0x80u8)
+        } else {
+            b.push_byte(byte)
+            break
+        }
+    }
+}
+
+priv fn build_synthetic_simple_cache(url: str, resp_unix_sec: i64, status_and_hdrs: [u8]) -> Vec<u8> {
+    let key = "1/0/$url"
+    let out = std.bytes.Bytes.new()
+    // 24B SimpleFileHeader
+    out.push_u64_le(bloodtest.desktop_cache.SIMPLE_INITIAL_MAGIC)
+    out.push_u32_le(5u32)
+    out.push_u32_le(key.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_str(key)
+    // Stream 1 body (1x1 GIF)
+    out.push_bytes(b"GIF89a\x01\x00\x01\x00")
+    // Stream 0 Pickle (modern layout with extra_flags bit 0x80000000)
+    let s0 = std.bytes.Bytes.new()
+    let us_1601 = resp_unix_sec * 1_000_000i64 + bloodtest.desktop_cache.CHROMIUM_EPOCH_OFFSET_US
+    let payload_sz = (4 + 4 + 8 + 8 + 8 + 4 + status_and_hdrs.len()).to_u32()
+    s0.push_u32_le(payload_sz)
+    s0.push_u32_le(0x8000_0003u32) // extra_flags bit + version 3
+    s0.push_u32_le(0u32) // extra_flags
+    s0.push_u64_le(us_1601.to_u64()) // request_time
+    s0.push_u64_le(us_1601.to_u64()) // response_time
+    s0.push_u64_le(us_1601.to_u64()) // original_response_time
+    s0.push_u32_le(status_and_hdrs.len().to_u32())
+    s0.push_bytes(status_and_hdrs)
+    out.push_bytes(s0.view_of())
+    // 32B SHA-256 key trailer (FLAG_HAS_KEY_SHA256 = 2)
+    for _ in 0..32 { out.push_byte(0xAAu8) }
+    // 24B SimpleFileEOF
+    out.push_u64_le(bloodtest.desktop_cache.SIMPLE_FINAL_MAGIC)
+    out.push_u32_le(3u32) // FLAG_HAS_CRC32 | FLAG_HAS_KEY_SHA256
+    out.push_u32_le(0u32)
+    out.push_u32_le(s0.len().to_u32())
+    out.push_u32_le(0u32)
+    out.into_vec()
+}
+
+priv fn build_synthetic_sstable(origin: str, key_name: str, use_snappy: bool) -> Vec<u8> {
+    // Construct one LevelDB data block containing _<origin>\x00\x01<key_name> + 8B internal trailer (type=1 live)
+    let ikey = std.bytes.Bytes.new()
+    ikey.push_byte('_')
+    ikey.push_str(origin)
+    ikey.push_byte(0u8)
+    ikey.push_byte(1u8)
+    ikey.push_str(key_name)
+    // 8B internal key trailer: low byte 1 = Value (live), 0 = Deletion (tombstone)
+    ikey.push_byte(1u8)
+    for _ in 0..7 { ikey.push_byte(0u8) }
+
+    let dblock = std.bytes.Bytes.new()
+    push_varint(mut dblock, 0u64) // shared
+    push_varint(mut dblock, ikey.len()) // non_shared
+    push_varint(mut dblock, 4u64) // val_len
+    dblock.push_bytes(ikey.view_of())
+    dblock.push_str("true")
+    dblock.push_u32_le(0u32) // restart[0] = 0
+    dblock.push_u32_le(1u32) // num_restarts = 1
+
+    let data_payload = if use_snappy {
+        // Valid Snappy stream: varint(uncompressed_len) + literal tag (len-1 << 2) + raw bytes
+        // Works cleanly for block < 60 bytes; for >= 60 bytes use 1-byte extra literal length (tag 60 << 2 = 240)
+        let sn = std.bytes.Bytes.new()
+        let ulen = dblock.len()
+        push_varint(mut sn, ulen)
+        if ulen <= 60 {
+            sn.push_byte(((ulen - 1) << 2u64).to_u8())
+        } else {
+            sn.push_byte((60u64 << 2u64).to_u8())
+            sn.push_byte((ulen - 1).to_u8())
+        }
+        sn.push_bytes(dblock.view_of())
+        sn.into_vec()
+    } else {
+        dblock.into_vec()
+    }
+
+    let sst = std.bytes.Bytes.new()
+    let data_off: u64 = 0
+    let data_sz = data_payload.len()
+    sst.push_bytes(data_payload.view_of())
+    sst.push_byte(if use_snappy { 1u8 } else { 0u8 })
+    sst.push_u32_le(0u32) // crc
+
+    // Index block pointing at data block (offset=0, size=data_sz)
+    let handle = std.bytes.Bytes.new()
+    push_varint(mut handle, data_off)
+    push_varint(mut handle, data_sz)
+    let iblock = std.bytes.Bytes.new()
+    push_varint(mut iblock, 0u64)
+    push_varint(mut iblock, 1u64)
+    push_varint(mut iblock, handle.len())
+    iblock.push_byte('z')
+    iblock.push_bytes(handle.view_of())
+    iblock.push_u32_le(0u32)
+    iblock.push_u32_le(1u32)
+
+    let idx_off = sst.len()
+    let idx_sz = iblock.len()
+    sst.push_bytes(iblock.view_of())
+    sst.push_byte(0u8)
+    sst.push_u32_le(0u32)
+
+    // 48B footer: metaindex handle (0,0) + index handle (idx_off, idx_sz) + pad + magic
+    let footer = std.bytes.Bytes.new()
+    push_varint(mut footer, 0u64)
+    push_varint(mut footer, 0u64)
+    push_varint(mut footer, idx_off)
+    push_varint(mut footer, idx_sz)
+    while footer.len() < 40 { footer.push_byte(0u8) }
+    footer.push_u64_le(bloodtest.desktop_leveldb.LEVELDB_TABLE_MAGIC)
+    sst.push_bytes(footer.view_of())
+    sst.into_vec()
+}
+
+priv fn build_synthetic_asar(blob_bytes: [u8]) -> Vec<u8> {
+    // Fake PNG header (benign) + JS file (benign) + unrecognized high-entropy .bin blob
+    let png = std.bytes.Bytes.new()
+    png.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    for i in 0..5000 { png.push_byte(((i * 37) % 256).to_u8()) }
+    let js = "console.log('hello');\n"
+
+    let off_png: u64 = 0
+    let off_js = png.len()
+    let off_blob = off_js + js.len()
+
+    let json_hdr = "{\"files\":{\"icon.png\":{\"size\":${png.len()},\"offset\":\"$off_png\"},\"main.js\":{\"size\":${js.len()},\"offset\":\"$off_js\"},\"opaque_payload.bin\":{\"size\":${blob_bytes.len()},\"offset\":\"$off_blob\"}}}"
+    let jlen = json_hdr.len()
+    let pad = (4u64 - (jlen % 4u64)) % 4u64
+    let header_obj_sz = 4u64 + jlen + pad
+    let header_sz = 4u64 + header_obj_sz
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(4u32)
+    out.push_u32_le(header_sz.to_u32())
+    out.push_u32_le(header_obj_sz.to_u32())
+    out.push_u32_le(jlen.to_u32())
+    out.push_str(json_hdr)
+    for _ in 0..pad { out.push_byte(0u8) }
+    out.push_bytes(png.view_of())
+    out.push_str(js)
+    out.push_bytes(blob_bytes)
+    out.into_vec()
+}
+
+test "v0.2 pillar 1: simple cache 78-param beacon redacts title by default and reveals with --show-titles" {
+    let url = "https://s-cdn.vendor.invalid/images/abc123.gif?ui=11111111-2222-3333-4444-555555555555&t=Private+Medical+Note"
+    for idx in 0..76 {
+        url.push("&p$idx=v$idx")
+    }
+    let hdrs = std.bytes.Bytes.new()
+    hdrs.push_str("HTTP/1.1 200 OK")
+    hdrs.push_byte(0u8)
+    hdrs.push_str("content-type: image/gif")
+    hdrs.push_byte(0u8)
+    hdrs.push_str("set-cookie: __ssid=abc123; Path=/")
+    hdrs.push_byte(0u8)
+    hdrs.push_byte(0u8)
+
+    let raw = build_synthetic_simple_cache(url, 1_767_123_900i64, hdrs.view_of())
+    let parsed = bloodtest.desktop_cache.parse_simple_cache_bytes(raw.view_of(), 0i64)
+    assert parsed.valid
+    assert parsed.has_http_response
+    assert parsed.host == "s-cdn.vendor.invalid"
+    assert parsed.content_type == "image/gif"
+    assert parsed.has_ssid_cookie
+    assert parsed.timestamp_utc.starts_with("2025-12-30")
+
+    // Fuzz/corrupt Simple Cache buffers must never panic
+    assert !bloodtest.desktop_cache.parse_simple_cache_bytes(b"short", 0i64).valid
+    assert !bloodtest.desktop_cache.parse_simple_cache_bytes(raw.view_of()[0..30], 0i64).valid
+}
+
+test "v0.2 pillar 1: leveldb raw + snappy SSTables, WAL, and Snappy bomb safety" {
+    let raw_sst = build_synthetic_sstable("https://app.invalid", "cai_glistening_summit.next", false)
+    let sn_sst = build_synthetic_sstable("https://app.invalid", "STATSIG_LOCAL_STORAGE_INTERNAL_STORE", true)
+
+    let h1: Vec<bloodtest.desktop_leveldb.LevelDbHit> = []
+    bloodtest.desktop_leveldb.scan_ldb_bytes(raw_sst.view_of(), "DemoApp", "/tmp/a.ldb", "~/a.ldb", mut h1)
+    assert h1.len() == 1
+    assert h1[0].family == "localstorage-telemetry-experiment-flag"
+
+    let h2: Vec<bloodtest.desktop_leveldb.LevelDbHit> = []
+    bloodtest.desktop_leveldb.scan_ldb_bytes(sn_sst.view_of(), "DemoApp", "/tmp/b.ldb", "~/b.ldb", mut h2)
+    assert h2.len() == 1
+    assert h2[0].family == "localstorage-analytics-sdk"
+
+    // Snappy zip-bomb (declares 200 MB from 4 bytes) and invalid copy offset 0 must reject safely
+    assert bloodtest.desktop_leveldb.snappy_decompress([0x80u8, 0x80u8, 0x80u8, 0x60u8, 0x00u8], 4_194_304u64).is_none()
+    assert bloodtest.desktop_leveldb.snappy_decompress([0x08u8, 0x01u8, 0x00u8], 4_194_304u64).is_none()
+}
+
+@overflow(wrap)
+priv fn lcg_next(s: u64) -> u64 {
+    s * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "v0.2 pillar 1: ASAR high-entropy blob detection, benign app 0 FPs, export-evidence, and draft-dsar" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemEnv,
+        std.tasks.PoolTasks
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodtest-v02-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+
+        // 1. Seed synthetic Desktop cache + LevelDB + ASAR in isolated synthetic root
+        let cdir = std.path.join(root, "Library/Application Support/Claude/Cache/Cache_Data")
+        let ldir = std.path.join(root, "Library/Application Support/Claude/Local Storage/leveldb")
+        let rdir = std.path.join(root, "Applications/Claude.app/Contents/Resources")
+        std.sys.Fs.make_dir_all(cdir)?
+        std.sys.Fs.make_dir_all(ldir)?
+        std.sys.Fs.make_dir_all(rdir)?
+
+        let url = "https://s-cdn.vendor.invalid/images/pixel99.gif?ui=11111111-2222-3333-4444-555555555555&t=Private+Medical+Note"
+        for idx in 0..76 { url.push("&k$idx=val$idx") }
+        let hdrs = std.bytes.Bytes.new()
+        hdrs.push_str("HTTP/1.1 200 OK")
+        hdrs.push_byte(0u8)
+        hdrs.push_str("content-type: image/gif")
+        hdrs.push_byte(0u8)
+        hdrs.push_byte(0u8)
+        std.sys.Fs.write(std.path.join(cdir, "0123456789abcdef_0"), build_synthetic_simple_cache(url, 1_767_123_900i64, hdrs.view_of()))?
+
+        std.sys.Fs.write(std.path.join(ldir, "000005.ldb"), build_synthetic_sstable("https://app.invalid", "cai_glistening_summit.next", true))?
+
+        // Build deterministic high-entropy 16 KiB blob via LCG (H ~ 7.99 bits/byte)
+        let blob = std.bytes.Bytes.with_capacity(16_384)
+        let state: u64 = 0x123456789abcdef1u64
+        for _ in 0..16_384 {
+            state = lcg_next(state)
+            blob.push_byte(((state >> 32u64) & 0xFFu64).to_u8())
+        }
+        assert bloodtest.desktop_asar.shannon_entropy(blob.view_of()) > 7.8
+        std.sys.Fs.write(std.path.join(rdir, "app.asar"), build_synthetic_asar(blob.view_of()))?
+
+        let cfg = bloodtest.model.ScanConfig {
+            home_dir: root.clone(),
+            workspace_dir: root.clone(),
+            custom_root: .Some(root.clone()),
+            include_transcripts: false,
+            include_desktop: true,
+            include_browsers: false,
+            show_titles: false,
+            include_posture: false,
+            output_json: false,
+            output_sarif: false,
+            output_domains: false,
+            diff_path: .None,
+            export_evidence_dir: .None,
+            draft_dsar_dir: .None,
+            no_color: true,
+            fail_on: .High,
+            fail_on_evidence: .None,
+            max_file_bytes: 536_870_912u64,
+        }
+
+        let res = bloodtest.run_scan_full(cfg)
+        assert res.report.summary.confirmed_transmitted == 1
+        assert res.report.desktop_beacons.len() == 1
+        assert res.report.desktop_beacons[0].private_title_count == 1
+        assert res.report.desktop_beacons[0].shown_titles.len() == 0
+        assert res.report.telemetry_domains.len() == 1
+        assert res.report.telemetry_domains[0] == "s-cdn.vendor.invalid"
+
+        // Default JSON MUST NOT leak private chat title
+        let j = bloodtest.output.render_json(res.report)
+        assert !j.contains("Private Medical Note")
+
+        // Verify ASAR blob + LevelDB dormant finding present
+        let rules: Set<str> = Set.new()
+        for f in res.report.findings { rules.insert(f.rule_id.clone()) }
+        assert rules.contains("desktop-beacon-title-param")
+        assert rules.contains("localstorage-telemetry-experiment-flag")
+        assert rules.contains("desktop-asar-high-entropy-blob")
+
+        // Test --export-evidence + refuse overwrite on non-empty dir
+        let ev_dir = std.path.join(root, "ev-out")
+        let exp_res = bloodtest.forensics_io.export_evidence_bundle(ev_dir, res.report, res.evidence.view_of())
+        assert exp_res.is_ok()
+        assert std.sys.Fs.exists(std.path.join(ev_dir, "SHA256SUMS.txt"))?
+        assert std.sys.Fs.exists(std.path.join(ev_dir, "README_SENSITIVE.txt"))?
+        assert std.sys.Fs.exists(std.path.join(ev_dir, ".gitignore"))?
+        // Second export to non-empty dir MUST fail safely!
+        assert bloodtest.forensics_io.export_evidence_bundle(ev_dir, res.report, res.evidence.view_of()).is_err()
+
+        // Test --draft-dsar offline generator
+        let dsar_dir = std.path.join(root, "dsar-out")
+        let dsar_res = bloodtest.forensics_io.generate_dsar_drafts(dsar_dir, res.report)
+        assert dsar_res.is_ok()
+        assert std.sys.Fs.exists(std.path.join(dsar_dir, "Claude_gdpr_eprivacy_draft.txt"))?
+        assert std.sys.Fs.exists(std.path.join(dsar_dir, "Claude_ccpa_cpra_draft.txt"))?
+    }
+}
+
+test "v0.2 adversarial probe regressions: B1 varint overflow, B2 node_modules addon, B3/B6/B8 cache hygiene" {
+    // B1: Oversized varint (0xFF..0x01 = u64::MAX) in WAL WriteBatch and SSTable MUST NOT trap with integer_overflow
+    let hostile_wal = std.bytes.Bytes.new()
+    let batch = std.bytes.Bytes.new()
+    batch.push_u64_le(1u64) // seq
+    batch.push_u32_le(1u32) // count = 1
+    batch.push_byte(1u8) // Put
+    // 10-byte varint encoding u64::MAX
+    for _ in 0..9 { batch.push_byte(0xFFu8) }
+    batch.push_byte(0x01u8)
+    hostile_wal.push_u32_le(0u32) // crc
+    hostile_wal.push_byte((batch.len() & 0xFFu64).to_u8())
+    hostile_wal.push_byte(((batch.len() >> 8u64) & 0xFFu64).to_u8())
+    hostile_wal.push_byte(1u8) // FULL
+    hostile_wal.push_bytes(batch.view_of())
+    let wh: Vec<bloodtest.desktop_leveldb.LevelDbHit> = []
+    bloodtest.desktop_leveldb.scan_wal_bytes(hostile_wal.view_of(), "App", "/tmp/w.log", "~/w.log", mut wh)
+    assert wh.len() == 0
+
+    // B8: Nested URL inside query string MUST NOT hijack extract_url_from_cache_key
+    let nested_key = "1/0/https://evil.invalid/collect?a=1&r=https://a.sentry.io/track/x"
+    let extracted = bloodtest.desktop_cache.extract_url_from_cache_key(nested_key)
+    assert extracted.starts_with("https://evil.invalid/collect")
+
+    // Double-keyed browser key takes final space-separated URL
+    let dk_key = "1/0/_dk_https://claude.ai https://claude.ai https://s-cdn.vendor.invalid/images/p.gif?t=hi"
+    assert bloodtest.desktop_cache.extract_url_from_cache_key(dk_key).starts_with("https://s-cdn.vendor.invalid")
 }

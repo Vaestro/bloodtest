@@ -314,10 +314,12 @@ pub fn render_scorecard(report: bloodtest.model.Report, no_color: bool, show_all
     out.push_str(" v${report.tool_version}  |  Zero-Network AI Stack Security Audit\n")
     out.push_str("  Mode: ")
     out.push_str(colorize("No Net capability declared", "32", c))
-    if report.pure_read_only {
+    if report.posture_checks.len() > 0 {
+        out.push_str("  |  CIS --posture enabled\n")
+    } else if report.pure_read_only {
         out.push_str("  |  Default scan: 0 subprocesses\n")
     } else {
-        out.push_str("  |  CIS --posture enabled\n")
+        out.push_str("  |  Opt-in export/DSAR write mode\n")
     }
     out.push_str(colorize(rule_line, "90", c))
 
@@ -335,13 +337,39 @@ pub fn render_scorecard(report: bloodtest.model.Report, no_color: bool, show_all
     out.push_str("  |  ")
     out.push_str(colorize("MED ${s.medium}", if s.medium > 0 { "33" } else { "32" }, c))
     out.push_str("  |  LOW ${s.low}  |  INFO ${s.info}\n")
-    out.push_str("  Evidence : ACTIVE_ON_DISK ${s.active_on_disk}  |  PRESENT_OR_DORMANT ${s.present_or_dormant}\n")
+    out.push_str("  Evidence : CONFIRMED_TRANSMITTED ${s.confirmed_transmitted}  |  ACTIVE_ON_DISK ${s.active_on_disk}  |  PRESENT_OR_DORMANT ${s.present_or_dormant}\n")
     out.push_str("  Coverage : ${s.files_scanned} files (${bloodtest.util.format_bytes(s.bytes_scanned)}) in $dur_str")
     if s.permission_denied_count > 0 {
         out.push_str("  |  ${s.permission_denied_count} permission-denied")
     }
     out.push_str("\n")
     out.push_str("  Supply   : ${s.skills_pinned} hashed configs/skills (${s.skills_signed_oms} with .oms.sig)  |  ${s.mcp_servers} MCP servers\n")
+
+    // Desktop & Electron telemetry beacons table (Pillar 1)
+    if report.desktop_beacons.len() > 0 {
+        out.push_str("\n")
+        out.push_str(colorize(thin_line, "90", c))
+        out.push_str("  DESKTOP & ELECTRON BEACONS (Redacted)\n")
+        out.push_str("  App           Host                         Count  Params   Titles/UUID\n")
+        for b in report.desktop_beacons {
+            let acol = pad_right(bloodtest.util.sanitize_output(b.app, 12), 13)
+            let hcol = pad_right(bloodtest.util.sanitize_output(b.host, 27), 28)
+            let ccol = pad_right("${b.count}", 6)
+            let prng = if b.min_params == b.max_params { "${b.max_params}" } else { "${b.min_params}-${b.max_params}" }
+            let pcol = pad_right(prng, 8)
+            let meta = if b.private_title_count > 0 {
+                "${b.private_title_count} redacted titles, ${b.uuid_count} UUID"
+            } else if b.uuid_count > 0 {
+                "${b.uuid_count} UUID"
+            } else {
+                "-"
+            }
+            out.push_str("  $acol $hcol $ccol $pcol $meta\n")
+            if b.shown_titles.len() > 0 {
+                out.push_str("                --show-titles: ${std.text.join(b.shown_titles.clone(), " | ")}\n")
+            }
+        }
+    }
 
     // Provider transcript storage table
     if report.provider_storage.len() > 0 {

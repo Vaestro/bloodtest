@@ -186,6 +186,34 @@ pub struct ScanSummary {
 }
 
 @derive(std.Json)
+pub struct DesktopBeacon {
+    pub app: str,
+    pub host: str,
+    pub path_template: str,
+    pub count: u64,
+    pub min_params: u64,
+    pub max_params: u64,
+    pub earliest_utc: str,
+    pub latest_utc: str,
+    pub confirmed_http: bool,
+    pub http_status: str,
+    pub content_type: str,
+    pub has_ssid_cookie: bool,
+    pub param_names: Vec<str>,
+    pub private_title_count: u64,
+    pub generic_title_count: u64,
+    pub uuid_count: u64,
+    pub script_crossref: str,
+    pub shown_titles: Vec<str>,
+}
+
+pub struct EvidenceArtifact {
+    pub app: str,
+    pub kind: str,
+    pub abs_path: str,
+}
+
+@derive(std.Json)
 pub struct Report {
     pub schema_version: str,
     pub tool_version: str,
@@ -197,6 +225,8 @@ pub struct Report {
     pub skill_pins: Vec<SkillPin>,
     pub mcp_servers: Vec<McpServerSummary>,
     pub provider_storage: Vec<ProviderStorage>,
+    pub desktop_beacons: Vec<DesktopBeacon> = [],
+    pub telemetry_domains: Vec<str> = [],
     pub opt_out_matrix: Vec<OptOutRow>,
     pub posture_checks: Vec<PostureCheck>,
     pub diff_entries: Vec<DiffEntry>,
@@ -207,10 +237,16 @@ pub struct ScanConfig {
     pub workspace_dir: str,
     pub custom_root: Option<str>,
     pub include_transcripts: bool,
+    pub include_desktop: bool,
+    pub include_browsers: bool,
+    pub show_titles: bool,
     pub include_posture: bool,
     pub output_json: bool,
     pub output_sarif: bool,
+    pub output_domains: bool,
     pub diff_path: Option<str>,
+    pub export_evidence_dir: Option<str>,
+    pub draft_dsar_dir: Option<str>,
     pub no_color: bool,
     pub fail_on: Severity,
     pub fail_on_evidence: Option<EvidenceTier>,

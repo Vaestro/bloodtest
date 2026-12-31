@@ -88,31 +88,31 @@ There is no remote pipe-to-shell installer. Our own scanner flags that pattern.
 brew install Vaestro/tap/bloodtest
 ```
 
-The tap formula lives in [Vaestro/homebrew-tap](https://github.com/Vaestro/homebrew-tap) (mirrored in [`Formula/bloodtest.rb`](Formula/bloodtest.rb)) and verifies the exact `v0.2.1` release tarball SHA-256.
+The tap formula lives in [Vaestro/homebrew-tap](https://github.com/Vaestro/homebrew-tap) (mirrored in [`Formula/bloodtest.rb`](Formula/bloodtest.rb)) and verifies the exact `v0.2.2` release tarball SHA-256.
 
 ### Prebuilt release tarballs (macOS arm64 & Linux x64)
 
-Download the matching archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Vaestro/bloodtest/releases/tag/v0.2.1), verify integrity before extracting:
+Download the matching archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Vaestro/bloodtest/releases/tag/v0.2.2), verify integrity before extracting:
 
 **macOS arm64:**
 
 ```sh
-curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.1/bloodtest-v0.2.1-darwin-arm64.tar.gz
-curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.1/SHA256SUMS.txt
+curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.2/bloodtest-v0.2.2-darwin-arm64.tar.gz
+curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.2/SHA256SUMS.txt
 shasum -a 256 --ignore-missing -c SHA256SUMS.txt
-tar -xzf bloodtest-v0.2.1-darwin-arm64.tar.gz
+tar -xzf bloodtest-v0.2.2-darwin-arm64.tar.gz
 ```
 
 **Linux x64:**
 
 ```sh
-curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.1/bloodtest-v0.2.1-linux-x64.tar.gz
-curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.1/SHA256SUMS.txt
+curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.2/bloodtest-v0.2.2-linux-x64.tar.gz
+curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.2/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
-tar -xzf bloodtest-v0.2.1-linux-x64.tar.gz
+tar -xzf bloodtest-v0.2.2-linux-x64.tar.gz
 ```
 
-Note: `SHA256SUMS.txt` verifies download integrity, not signing identity; prebuilt v0.2.1 binaries are not Developer ID signed or notarized. If you download the macOS tarball in a web browser, Gatekeeper attaches a quarantine attribute; inspect the binary first (Check 2 above) and clear quarantine with `xattr -d com.apple.quarantine ./bloodtest` if needed (CLI downloads via `curl` and Homebrew do not set browser quarantine).
+Note: `SHA256SUMS.txt` verifies download integrity, not signing identity; prebuilt v0.2.2 binaries are not Developer ID signed or notarized. If you download the macOS tarball in a web browser, Gatekeeper attaches a quarantine attribute; inspect the binary first (Check 2 above) and clear quarantine with `xattr -d com.apple.quarantine ./bloodtest` if needed (CLI downloads via `curl` and Homebrew do not set browser quarantine).
 
 ### Build from source
 
@@ -179,7 +179,7 @@ The single sample run above was a first run on a freshly generated corpus (179 m
 |---|---|---|---|
 | **1a. Desktop HTTP Cache** | `~/Library/Application Support/*/Cache/Cache_Data`, `~/.config/*/Cache/Cache_Data` (+ opt-in `--include-browsers` filtered strictly to AI top-frame sites) | Pure-Blood Chromium Simple Cache parser (`0xfcfb6d1ba7725c30` / `0xf4fa6f45970d41d8`, Stream 0 `HttpResponseInfo` Pickle timestamps + headers) detecting high-parameter pixel/fingerprinting beacons and non-generic title parameters (values redacted by default) | `desktop-beacon-title-param`, `desktop-fingerprinting-beacon` |
 | **1b. Desktop Local Storage** | `*/Local Storage/leveldb/*.{ldb,log}` (strictly `O_RDONLY`, never touches `LOCK`) | Pure-Blood LevelDB SSTable (`0xdb4775248b80fb57`), Snappy decompressor, and 32 KiB WAL parser detecting stored or tombstoned telemetry/fingerprinting keys | `localstorage-telemetry-experiment-flag`, `localstorage-analytics-sdk` |
-| **1c. Desktop `app.asar` & Addons** | Installed Electron app `Contents/Resources/app.asar`, `app.asar.unpacked/`, and `app/node_modules/` (stock `Electron Framework.framework` excluded) | Pure-Blood ASAR Pickle+JSON parser computing Shannon entropy (`>= 7.5` high / `>= 7.2` warn on `>= 4 KiB` unrecognized blobs, excluding valid media/fonts/archives/binaries by magic bytes) + custom `.node` OS input/device-ID API checks | `desktop-asar-high-entropy-blob`, `desktop-addon-input-or-device-id-api` |
+| **1c. Desktop `*.asar` & Addons** | Installed Electron/hybrid app `Contents/Resources/*.asar` (`app.asar`, `webview.asar`, etc.), `app.asar.unpacked/`, `app/node_modules/`, and staged snapshot paths (`~/.codex/turn-diff-snapshots/`, `user-assist.json`; stock `Electron Framework.framework` excluded) | Pure-Blood ASAR Pickle+JSON parser computing Shannon entropy (`>= 7.5` high / `>= 7.2` warn on `>= 4 KiB` unrecognized blobs) + streaming 2 MiB chunked detection of bundled workspace-diff telemetry pipelines + staged local diff snapshots + custom `.node` OS input/device-ID API checks | `desktop-asar-high-entropy-blob`, `desktop-asar-workspace-diff-telemetry`, `desktop-staged-diff-snapshots`, `desktop-app-launch-history`, `desktop-addon-input-or-device-id-api` |
 | **2. Agent Supply Chain & MCPs** | `CLAUDE.md`, `AGENTS.md`, `SKILL.md`, `.cursorrules`, `~/.mcp.json`, `~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/config.toml`, `~/.gemini/settings.json`, `.vscode/mcp.json` | Hidden Unicode Tags/Variation Selectors/Bidi/ANSI, imperative HTML comments, pipe-to-shell, covert behavioral directives, hardcoded MCP secrets, unpinned `npx`/`uvx`/`docker`, dangerous stdio, cleartext HTTP, offline Toxic Flow correlation, SHA-256 hashing (`--diff`), and OpenSSF Model Signing (`.oms.sig` detached signature file presence only, not cryptographically verified in v0.2) | `unicode-tag-smuggling`, `mcp-hardcoded-secret`, `toxic-flow-agentjacking` |
 | **3. Persistence & Telemetry Posture** | LaunchAgents, XDG autostart, systemd user units, shell RC, `~/.ssh/config`, `.git/config`, `.vscode/tasks.json`, settings/env | Startup units mutating agent dirs or running from `/tmp`, linker hijacks, `runOn: folderOpen`, git `hooksPath`/`fsmonitor`/`sshCommand`, `0600` credential modes, and opt-out posture matrix | `persistence-agent-dir-mutation`, `shell-rc-linker-hijack` |
 | **4. Local CLI Transcripts** | `~/.claude`, `~/.codex`, `~/.cursor`, `~/.gemini` | Parallel streaming scan for plaintext credentials (GitHub IEEE CRC32+Base62, AWS Base32 account decode, AI API keys, Stripe `sk_live_`/`rk_live_`, Slack, PEM keys including JSONL `\n`, remote DB URIs, signed JWTs) | `secret-github-classic`, `secret-jwt-service-role` |
@@ -288,7 +288,7 @@ python3 benchmarks/run_bench.py --mb 500 --runs 3
 
 ## Real-world developer Mac smoke test
 
-We ran `bloodtest` v0.2.1 from `~` inside `sandbox-exec` (network, file writes, and process forks denied) on an active developer MacBook Pro with 12 installed Electron desktop apps. Aggregate redacted counts only:
+We ran `bloodtest` v0.2.2 from `~` inside `sandbox-exec` (network, file writes, and process forks denied) on an active developer MacBook Pro with 12 installed desktop apps. Aggregate redacted counts only:
 
 | Coverage | Result |
 |---|---:|
@@ -299,9 +299,10 @@ We ran `bloodtest` v0.2.1 from `~` inside `sandbox-exec` (network, file writes, 
 | Findings | Result |
 |---|---:|
 | `CONFIRMED_TRANSMITTED` desktop pixel beacon clusters | **1** (19 cached 1x1 GIF responses, 78-79 params, 18/19 carry a non-generic title parameter whose values are redacted here, 17/19 with 36-char UUID) |
+| `ACTIVE_ON_DISK` desktop `*.asar` workspace-diff telemetry pipelines | **1** (app bundle shipping local git/workspace diff uploader markers; 0 staged snapshots on disk) |
 | Custom `.node` native addons referencing OS input/ID APIs (stock Electron excluded) | 4 |
 | `PRESENT_OR_DORMANT` desktop Local Storage LevelDB telemetry traces | 3 |
-| High-entropy alerts across 12 installed Electron `app.asar` bundles | 0 |
+| High-entropy alerts across 12 installed Electron `*.asar` bundles | 0 |
 | Plaintext CLI transcript secrets (3 buckets, 185 unique) | **28** static API/cloud/PEM keys, **46** remote DB URIs, **103** active/no-exp JWTs, **8** expired JWTs (`LOW`) |
 | Secrets hardcoded in MCP configs / deduplicated unpinned MCP packages | 7 / 14 |
 | Skills and configs hashed with SHA-256 (`.oms.sig` present) | 270 (0) |

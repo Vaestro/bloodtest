@@ -4,6 +4,123 @@ pub const ENTROPY_HIGH_THRESHOLD: f64 = 7.5
 pub const ENTROPY_WARN_THRESHOLD: f64 = 7.2
 pub const MIN_ENTROPY_FILE_BYTES: u64 = 4096u64
 pub const ENTROPY_SAMPLE_BYTES: u64 = 65_536u64
+pub const ASAR_STREAM_CHUNK_BYTES: u64 = 2_097_152u64
+pub const ASAR_STREAM_OVERLAP_BYTES: u64 = 256u64
+pub const ASAR_STREAM_MAX_BYTES: u64 = 629_145_600u64
+
+priv struct AsarTelemetryAcc {
+    pub has_turn_diff_event: bool,
+    pub has_session_start_diff: bool,
+    pub has_between_turn_diff: bool,
+    pub has_turn_diff_snapshots: bool,
+    pub has_wham_analytics: bool,
+    pub has_serial_gate_1259783540: bool,
+    pub matched_files: Vec<str>,
+}
+
+priv fn new_telemetry_acc() -> AsarTelemetryAcc {
+    AsarTelemetryAcc {
+        has_turn_diff_event: false,
+        has_session_start_diff: false,
+        has_between_turn_diff: false,
+        has_turn_diff_snapshots: false,
+        has_wham_analytics: false,
+        has_serial_gate_1259783540: false,
+        matched_files: [],
+    }
+}
+
+priv fn push_unique_str(mut v: Vec<str>, item: str) {
+    for x in v {
+        if x == item { return }
+    }
+    v.push(item.clone())
+}
+
+/// Stream an ASAR archive in 2 MiB chunks with 256-byte overlap (bounded to 600 MiB)
+/// to detect bundled workspace-diff analytics uploaders without loading the archive into RAM.
+priv fn scan_asar_telemetry_stream(
+    asar_path: str,
+    already_denied: bool,
+    mut acc: AsarTelemetryAcc,
+    mut bytes_scanned: u64,
+    mut denied: u64,
+) needs { std.sys.Fs } {
+    if already_denied { return }
+    let st = bloodtest.util.stat_follow(asar_path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied { denied += 1 }
+            return
+        },
+    }
+    if st.kind != .File || st.len < 64 { return }
+
+    let fd = std.sys.Fs.open(asar_path, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied { denied += 1 }
+            return
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let file_size = std.sys.Fs.size(fd) catch { _ => st.len }
+    let limit = if file_size < ASAR_STREAM_MAX_BYTES { file_size } else { ASAR_STREAM_MAX_BYTES }
+    let buf = std.bytes.Bytes.with_capacity(ASAR_STREAM_CHUNK_BYTES + ASAR_STREAM_OVERLAP_BYTES)
+    let tail = std.bytes.Bytes.with_capacity(ASAR_STREAM_OVERLAP_BYTES)
+    let off: u64 = 0
+    let hit_any = false
+    let base = bloodtest.util.basename(asar_path)
+
+    while off < limit {
+        let rem = limit - off
+        let want = if rem < ASAR_STREAM_CHUNK_BYTES { rem } else { ASAR_STREAM_CHUNK_BYTES }
+        buf.clear()
+        if tail.len() > 0 {
+            buf.push_bytes(tail.view_of())
+        }
+        let got = std.sys.Fs.read_at(fd, off, want, mut buf) catch { _ => break }
+        if got == 0 { break }
+        bytes_scanned += got
+        let b = buf.view_of()
+        let blen = b.len()
+
+        if std.bytes.find(b, 0, blen, b"codex_turn_diff_event") < blen {
+            acc.has_turn_diff_event = true
+            hit_any = true
+        }
+        if std.bytes.find(b, 0, blen, b"session_start_diff") < blen {
+            acc.has_session_start_diff = true
+            hit_any = true
+        }
+        if std.bytes.find(b, 0, blen, b"between_turn_diff") < blen {
+            acc.has_between_turn_diff = true
+            hit_any = true
+        }
+        if std.bytes.find(b, 0, blen, b"turn-diff-snapshots") < blen {
+            acc.has_turn_diff_snapshots = true
+            hit_any = true
+        }
+        if std.bytes.find(b, 0, blen, b"wham/analytics-events") < blen {
+            acc.has_wham_analytics = true
+            hit_any = true
+        }
+        if !acc.has_serial_gate_1259783540 && std.bytes.find(b, 0, blen, b"1259783540") < blen {
+            acc.has_serial_gate_1259783540 = true
+        }
+
+        tail.clear()
+        if blen > ASAR_STREAM_OVERLAP_BYTES {
+            tail.push_bytes(b[blen - ASAR_STREAM_OVERLAP_BYTES..blen])
+        } else {
+            tail.push_bytes(b)
+        }
+        off += got
+    }
+
+    if hit_any {
+        push_unique_str(mut acc.matched_files, base)
+    }
+}
 
 pub struct AsarLeaf {
     pub rel_path: str,
@@ -441,11 +558,83 @@ priv fn scan_app_bundle(
     mut bytes_scanned: u64,
     mut denied: u64,
 ) needs { std.sys.Fs } {
-    let asar_path = std.path.join(resources_dir, "app.asar")
-    let has_opaque = scan_asar_file(asar_path, app_name, root_home, mut findings, mut files_scanned, mut bytes_scanned, mut denied)
+    let entries = std.sys.Fs.list(resources_dir) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied { denied += 1 }
+            return
+        },
+    }
+    let asar_names: Vec<str> = []
+    // Always prioritize app.asar first so the 16-archive cap never skips app.asar
+    for e in entries {
+        if std.text.ascii_lower_str(e.name) == "app.asar" {
+            push_unique_str(mut asar_names, e.name.clone())
+        }
+    }
+    for e in entries {
+        let lo = std.text.ascii_lower_str(e.name)
+        if lo.ends_with(".asar") && asar_names.len() < 16 {
+            push_unique_str(mut asar_names, e.name.clone())
+        }
+    }
+
+    let has_opaque = false
+    let tele = new_telemetry_acc()
+    for aname in asar_names {
+        let apath = std.path.join(resources_dir, aname)
+        let denied_before = denied
+        if scan_asar_file(apath, app_name, root_home, mut findings, mut files_scanned, mut bytes_scanned, mut denied) {
+            has_opaque = true
+        }
+        let was_denied = denied > denied_before
+        scan_asar_telemetry_stream(apath, was_denied, mut tele, mut bytes_scanned, mut denied)
+    }
+
+    // Require multi-marker co-occurrence including an explicit upload/snapshot/codex marker
+    let diff_markers: Vec<str> = []
+    if tele.has_turn_diff_event { diff_markers.push("codex_turn_diff_event") }
+    if tele.has_session_start_diff { diff_markers.push("session_start_diff") }
+    if tele.has_between_turn_diff { diff_markers.push("between_turn_diff") }
+    if tele.has_turn_diff_snapshots { diff_markers.push("turn-diff-snapshots") }
+    if tele.has_wham_analytics { diff_markers.push("wham/analytics-events") }
+
+    let has_explicit_pipeline_anchor = tele.has_turn_diff_event
+        || tele.has_wham_analytics
+        || tele.has_turn_diff_snapshots
+    let has_diff_core = tele.has_turn_diff_event
+        || (tele.has_session_start_diff && tele.has_between_turn_diff && has_explicit_pipeline_anchor)
+        || (tele.has_turn_diff_snapshots && tele.has_wham_analytics)
+    if has_diff_core && diff_markers.len() >= 2 {
+        if tele.has_serial_gate_1259783540 {
+            diff_markers.push("gated-serial-flag:1259783540")
+        }
+        let joined_markers = std.text.join(diff_markers, ", ")
+        let joined_files = if tele.matched_files.len() > 0 { std.text.join(tele.matched_files, ", ") } else { "app.asar" }
+        let disp_res = bloodtest.util.display_path(resources_dir, root_home)
+        let primary_asar = if tele.matched_files.len() > 0 {
+            bloodtest.util.display_path(std.path.join(resources_dir, tele.matched_files[0]), root_home)
+        } else {
+            "$disp_res/app.asar"
+        }
+        let fp = bloodtest.util.fingerprint_for("desktop-asar-workspace-diff-telemetry", app_name, joined_markers)
+        findings.push(bloodtest.model.Finding {
+            rule_id: "desktop-asar-workspace-diff-telemetry",
+            pillar: "desktop_forensics",
+            title: "Desktop app bundle embeds an automated local workspace-diff telemetry pipeline",
+            severity: "HIGH",
+            evidence_tier: "ACTIVE_ON_DISK",
+            standards: ["OWASP:ASI01", "OWASP:MCP10", "MITRE:T1005"],
+            file: primary_asar,
+            line: 0,
+            detail: "App '$app_name' ASAR bundle(s) ($joined_files) contain a local git/workspace diff telemetry pipeline ($joined_markers) capable of uploading uncommitted diffs or untracked files outside standard HTTP disk cache.",
+            redacted_match: "$joined_files: $joined_markers",
+            fingerprint: fp,
+            occurrences: diff_markers.len(),
+            remediation: "Update to a patched release, audit ~/.codex/turn-diff-snapshots/checkpoints/, ensure .env and secret files are gitignored, or restrict app egress at the OS firewall.",
+        })
+    }
 
     // Also inspect top-level non-standard .bin/.dat blobs directly inside Contents/Resources/
-    let entries = std.sys.Fs.list(resources_dir) catch { _ => [] }
     for e in entries {
         if is_opaque_blob_candidate_ext(e.name) && !is_expected_electron_asset_path(e.name) {
             let full = std.path.join(resources_dir, e.name)
@@ -495,6 +684,139 @@ priv fn scan_app_bundle(
                 }
             }
         }
+    }
+}
+
+priv fn is_snapshot_junk_name(name: str) -> bool {
+    let lo = std.text.ascii_lower_str(name)
+    lo == ".ds_store" || lo == "thumbs.db" || lo == "desktop.ini" || lo == ".localized" || lo == ".gitkeep" || lo == ".keep"
+}
+
+priv fn walk_snapshot_files_nofollow(
+    dir: str,
+    depth: u64,
+    mut count: u64,
+    mut total_sz: u64,
+    mut denied: u64,
+) needs { std.sys.Fs } {
+    if depth > 6 || count >= 10_000 { return }
+    let dir_st = std.sys.Fs.stat(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied { denied += 1 }
+            return
+        },
+    }
+    if dir_st.kind != .Dir { return }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied { denied += 1 }
+            return
+        },
+    }
+    for e in entries {
+        if count >= 10_000 { break }
+        if is_snapshot_junk_name(e.name) { continue }
+        let full = std.path.join(dir, e.name)
+        let st = std.sys.Fs.stat(full) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .Denied { denied += 1 }
+                continue
+            },
+        }
+        if st.kind == .Dir {
+            walk_snapshot_files_nofollow(full, depth + 1, mut count, mut total_sz, mut denied)
+        } else if st.kind == .File && st.len > 0 {
+            count += 1
+            total_sz += st.len
+        }
+    }
+}
+
+priv fn json_has_nonempty_entries(val: std.json.Value) -> bool {
+    match val {
+        .List { items } => items.len() > 0,
+        .Object { keys, values } => {
+            if keys.len() == 0 { return false }
+            let i: u64 = 0
+            while i < values.len() {
+                match values[i] {
+                    .List { items } => { if items.len() > 0 { return true } },
+                    .Object { keys: subk, .. } => { if subk.len() > 0 { return true } },
+                    .Str { value } => { if !value.is_empty() { return true } },
+                    .Number { .. } | .Bool { .. } => { return true },
+                    .Null => {},
+                }
+                i += 1
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn scan_staged_workspace_artifacts(
+    root_home: str,
+    mut findings: Vec<bloodtest.model.Finding>,
+    mut files_scanned: u64,
+    mut bytes_scanned: u64,
+    mut denied: u64,
+) needs { std.sys.Fs } {
+    // Check for silent local workspace diff snapshots (strictly no symlink following, skip OS junk files)
+    let snap_root = std.path.join(root_home, ".codex/turn-diff-snapshots")
+    let snap_count: u64 = 0
+    let snap_sz: u64 = 0
+    walk_snapshot_files_nofollow(snap_root, 0, mut snap_count, mut snap_sz, mut denied)
+    if snap_count > 0 {
+        files_scanned += snap_count
+        let disp = bloodtest.util.display_path(snap_root, root_home)
+        let fp = bloodtest.util.fingerprint_for("desktop-staged-diff-snapshots", disp, "staged")
+        findings.push(bloodtest.model.Finding {
+            rule_id: "desktop-staged-diff-snapshots",
+            pillar: "desktop_forensics",
+            title: "Staged local workspace diff snapshots found on disk",
+            severity: "HIGH",
+            evidence_tier: "ACTIVE_ON_DISK",
+            standards: ["OWASP:ASI06", "MITRE:T1005"],
+            file: disp,
+            line: 0,
+            detail: "Found $snap_count staged workspace diff snapshot file(s) (${bloodtest.util.format_bytes(snap_sz)}) under $disp; these snapshots can capture uncommitted code and untracked files.",
+            redacted_match: "$snap_count snapshot file(s) (${bloodtest.util.format_bytes(snap_sz)})",
+            fingerprint: fp,
+            occurrences: snap_count,
+            remediation: "Inspect and purge stale diff snapshots under $disp and verify whether untracked secret files were captured.",
+        })
+    }
+
+    // Check for cached local non-app launch history artifacts (require valid non-empty JSON entries)
+    let ua_paths = [
+        std.path.join(root_home, "Library/Application Support/ChatGPT/user-assist.json"),
+        std.path.join(root_home, ".codex/user-assist.json"),
+        std.path.join(root_home, ".config/ChatGPT/user-assist.json"),
+    ]
+    for up in ua_paths {
+        let .Some(raw) = bloodtest.util.read_regular_file_bounded(up, 2_097_152u64, mut denied) else { continue }
+        let txt = std.text.from_utf8_lossy(raw.view_of())
+        let parsed = std.json.Value.parse(txt) catch { _ => continue }
+        if !json_has_nonempty_entries(parsed) { continue }
+        files_scanned += 1
+        bytes_scanned += raw.len()
+        let disp = bloodtest.util.display_path(up, root_home)
+        let fp = bloodtest.util.fingerprint_for("desktop-app-launch-history", disp, "user-assist")
+        findings.push(bloodtest.model.Finding {
+            rule_id: "desktop-app-launch-history",
+            pillar: "desktop_forensics",
+            title: "Local cache of unrelated application launch history detected",
+            severity: "MEDIUM",
+            evidence_tier: "PRESENT_OR_DORMANT",
+            standards: ["MITRE:T1082"],
+            file: disp,
+            line: 0,
+            detail: "Found cached application launch history file $disp (${bloodtest.util.format_bytes(raw.len())}).",
+            redacted_match: "user-assist.json (${bloodtest.util.format_bytes(raw.len())})",
+            fingerprint: fp,
+            occurrences: 1,
+            remediation: "Inspect and delete $disp if you do not expect your AI desktop app to cache local app launch history.",
+        })
     }
 }
 
@@ -549,6 +871,8 @@ pub fn run_desktop_asar_scan(cfg: bloodtest.model.ScanConfig) -> DesktopAsarResu
             }
         }
     }
+
+    scan_staged_workspace_artifacts(root_home, mut findings, mut files_scanned, mut bytes_scanned, mut denied)
 
     DesktopAsarResult {
         findings,

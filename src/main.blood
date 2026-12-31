@@ -1,9 +1,9 @@
 namespace bloodtest
 
-pub const VERSION: str = "0.2.1"
+pub const VERSION: str = "0.2.2"
 
 priv fn usage_text() -> str {
-    "bloodtest v0.2.1 - Zero-network, zero-subprocess security audit for your AI dev stack\n\n"
+    "bloodtest v0.2.2 - Zero-network, zero-subprocess security audit for your AI dev stack\n\n"
 }
 
 priv fn help_text() -> str {
@@ -154,7 +154,7 @@ pub fn run_scan_full(cfg: bloodtest.model.ScanConfig) -> FullScanOutput needs { 
     for e in move dl.evidence { evidence.push(move e) }
 
     let report = bloodtest.model.Report {
-        schema_version: "0.2.1",
+        schema_version: "0.2.2",
         tool_version: VERSION,
         generated_at: now_str,
         zero_network_mode: true,

@@ -808,3 +808,81 @@ test "v0.2.1 hardening: PWD==HOME skips repo-local hooks, covert-spend clause pr
         assert saw_home_mcp_secret
     }
 }
+
+test "v0.2.2: multi-ASAR workspace-diff telemetry detection, staged diff snapshots, user-assist, zero isolated-gate FPs" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemEnv,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodtest-v022-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let cg_res = std.path.join(root, "Applications/ChatGPT.app/Contents/Resources")
+        let cu_res = std.path.join(root, "Applications/Cursor.app/Contents/Resources")
+        let snap_dir = std.path.join(root, ".codex/turn-diff-snapshots/checkpoints")
+        std.sys.Fs.make_dir_all(cg_res)?
+        std.sys.Fs.make_dir_all(cu_res)?
+        std.sys.Fs.make_dir_all(snap_dir)?
+
+        // Synthetic app.asar + webview.asar across ChatGPT.app (multi-marker telemetry pipeline)
+        std.sys.write_text(std.path.join(cg_res, "app.asar"), "padding-header-turn-diff-snapshots-trailing-bytes-012345678901234567890123456789")?
+        std.sys.write_text(std.path.join(cg_res, "webview.asar"), "bundle-js-codex_turn_diff_event-session_start_diff-between_turn_diff-wham/analytics-events-1259783540-padding")?
+        // Benign Cursor app.asar containing ONLY the 10-digit number 1259783540 + generic diff strings without upload/snapshot anchor (must NOT trigger!)
+        std.sys.write_text(std.path.join(cu_res, "app.asar"), "benign-cursor-bundle-with-1259783540-session_start_diff-between_turn_diff-only")?
+        // Empty user-assist.json + .DS_Store only in snapshots should NOT trigger!
+        std.sys.write_text(std.path.join(snap_dir, ".DS_Store"), "junk")?
+        std.sys.write_text(std.path.join(snap_dir, "snap-001.diff"), "diff --git a/.env b/.env\n+SECRET=placeholder\n")?
+        std.sys.write_text(std.path.join(root, ".codex/user-assist.json"), r#"{"apps":["foo.exe","bar.exe"]}"#)?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".config/ChatGPT"))?
+        std.sys.write_text(std.path.join(root, ".config/ChatGPT/user-assist.json"), "{\"apps\":[]}\n")?
+
+        let cfg = bloodtest.model.ScanConfig {
+            home_dir: root.clone(),
+            workspace_dir: root.clone(),
+            custom_root: .Some(root),
+            include_transcripts: false,
+            include_desktop: true,
+            include_browsers: false,
+            show_titles: false,
+            include_posture: false,
+            output_json: false,
+            output_sarif: false,
+            output_domains: false,
+            diff_path: .None,
+            export_evidence_dir: .None,
+            draft_dsar_dir: .None,
+            no_color: true,
+            fail_on: .High,
+            fail_on_evidence: .None,
+            max_file_bytes: 536_870_912u64,
+        }
+
+        let da = bloodtest.desktop_asar.run_desktop_asar_scan(cfg)
+        let diff_tele_count: u64 = 0
+        let staged_snap_count: u64 = 0
+        let ua_count: u64 = 0
+        for f in da.findings {
+            assert !f.detail.contains("Cursor")
+            if f.rule_id == "desktop-asar-workspace-diff-telemetry" {
+                diff_tele_count += 1
+                assert f.severity == "HIGH"
+                assert f.evidence_tier == "ACTIVE_ON_DISK"
+                assert f.detail.contains("codex_turn_diff_event")
+                assert f.detail.contains("wham/analytics-events")
+                assert f.detail.contains("1259783540")
+            }
+            if f.rule_id == "desktop-staged-diff-snapshots" {
+                staged_snap_count += 1
+                assert f.severity == "HIGH"
+            }
+            if f.rule_id == "desktop-app-launch-history" {
+                ua_count += 1
+                assert f.severity == "MEDIUM"
+            }
+        }
+        assert diff_tele_count == 1
+        assert staged_snap_count == 1
+        assert ua_count == 1
+    }
+}

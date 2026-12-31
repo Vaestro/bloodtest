@@ -3,10 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 jobs:
-  verify-and-test:
+  verify-and-test-macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,7 +41,7 @@ jobs:
           blood build --release -o ./bloodtest
           ls -lh ./bloodtest
 
-      - name: Enforce zero-network and zero-process-spawn binary gate
+      - name: Enforce zero-network and zero-process-spawn binary gate (macOS)
         run: |
           set -euo pipefail
           echo "=== otool -L ==="
@@ -79,6 +80,113 @@ jobs:
           assert d["summary"]["confirmed_transmitted"] == 1
           assert d["summary"]["total_findings"] >= 20
           assert sum(p["unique_secrets"] for p in d["provider_storage"]) == 9
-          print("CI_SANDBOX_GATE_PASS", d["summary"]["total_findings"])
+          print("CI_MACOS_SANDBOX_GATE_PASS", d["summary"]["total_findings"])
           '
           rm -rf /tmp/ci-corpus /tmp/ci-out.json
+
+      - name: Package darwin-arm64 release tarball
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          COPYFILE_DISABLE=1 tar -czf dist/bloodtest-v0.2.1-darwin-arm64.tar.gz bloodtest LICENSE README.md
+          shasum -a 256 dist/bloodtest-v0.2.1-darwin-arm64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodtest-darwin-arm64
+          path: dist/bloodtest-v0.2.1-darwin-arm64.tar.gz
+
+  verify-and-test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood v0.0.28 Linux x86_64 (pinned SHA-256, no pipe-to-shell)
+        run: |
+          set -euo pipefail
+          VER="0.0.28"
+          ARCHIVE="blood-${VER}-linux-x86_64.tar.gz"
+          EXPECTED_SHA="6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+          curl -fsSL --retry 3 -o "/tmp/${ARCHIVE}" "https://github.com/anomalyco/blood/releases/download/v${VER}/${ARCHIVE}"
+          echo "${EXPECTED_SHA}  /tmp/${ARCHIVE}" | sha256sum -c -
+          mkdir -p "$HOME/.blood/toolchains/v${VER}" "$HOME/.blood/bin"
+          tar -xzf "/tmp/${ARCHIVE}" -C "$HOME/.blood/toolchains/v${VER}"
+          if [ ! -x "$HOME/.blood/toolchains/v${VER}/blood" ]; then
+            SUBDIR=$(find "$HOME/.blood/toolchains/v${VER}" -maxdepth 3 -name blood -type f | head -n1)
+            test -n "$SUBDIR"
+            mv "$(dirname "$SUBDIR")"/* "$HOME/.blood/toolchains/v${VER}/" 2>/dev/null || true
+          fi
+          chmod +x "$HOME/.blood/toolchains/v${VER}/blood"
+          ln -sfn "toolchains/v${VER}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Typecheck, run all unit/integration tests, and build release binary
+        run: |
+          set -euo pipefail
+          blood check
+          blood test
+          blood build --release -o ./bloodtest
+          ls -lh ./bloodtest
+
+      - name: Enforce zero-network and zero-process-spawn binary gate (Linux)
+        run: |
+          set -euo pipefail
+          echo "=== ldd ./bloodtest ==="
+          ldd ./bloodtest
+          NETLIBS=$(ldd ./bloodtest | grep -iE 'libcurl|libssl|libcrypto|libgnutls|libnss|libnghttp2|libresolv' || true)
+          if [ -n "$NETLIBS" ]; then
+            echo "FAIL: unexpected network/TLS libraries linked: $NETLIBS"
+            exit 1
+          fi
+
+          echo "=== nm -D undefined network & process-spawn symbol check ==="
+          FORBIDDEN=$(nm -D --undefined-only ./bloodtest | grep -iE '(^|[[:space:]_@])(socket|connect|getaddrinfo|bind|listen|accept|sendto|recvfrom|curl|posix_spawn|posix_spawnp|execve|popen|system)($|@)' || true)
+          if [ -n "$FORBIDDEN" ]; then
+            echo "FAIL: forbidden network or process-spawn symbols found: $FORBIDDEN"
+            exit 1
+          fi
+          echo "ZERO_NET_AND_ZERO_SPAWN_SYMBOLS_LINUX"
+
+      - name: Run offline synthetic corpus verification (Linux)
+        run: |
+          set -euo pipefail
+          python3 benchmarks/gen_corpus.py --out /tmp/ci-corpus --mb 8
+          set +e
+          if unshare -r -n true 2>/dev/null; then
+            echo "Running inside network-isolated unshare -r -n"
+            unshare -r -n ./bloodtest --path /tmp/ci-corpus --json > /tmp/ci-out.json
+          else
+            echo "unshare -r -n restricted by runner AppArmor; running offline binary directly"
+            ./bloodtest --path /tmp/ci-corpus --json > /tmp/ci-out.json
+          fi
+          RC=$?
+          set -e
+          if [ "$RC" -ne 1 ]; then
+            echo "FAIL: expected exit code 1 on seeded findings, got $RC"
+            exit 1
+          fi
+          python3 -c '
+          import json
+          d = json.load(open("/tmp/ci-out.json"))
+          assert d["zero_network_mode"] is True
+          assert d["pure_read_only"] is True
+          assert d["summary"]["confirmed_transmitted"] == 1
+          assert d["summary"]["total_findings"] >= 20
+          assert sum(p["unique_secrets"] for p in d["provider_storage"]) == 9
+          print("CI_LINUX_GATE_PASS", d["summary"]["total_findings"])
+          '
+          rm -rf /tmp/ci-corpus /tmp/ci-out.json
+
+      - name: Package linux-x64 release tarball
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar -czf dist/bloodtest-v0.2.1-linux-x64.tar.gz bloodtest LICENSE README.md
+          sha256sum dist/bloodtest-v0.2.1-linux-x64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodtest-linux-x64
+          path: dist/bloodtest-v0.2.1-linux-x64.tar.gz

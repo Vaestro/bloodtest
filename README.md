@@ -5,11 +5,11 @@
 AI coding tools and desktop Electron apps leave session transcripts, HTTP disk caches, Local Storage LevelDB tables, skills, MCP configs, and startup entries across your home directory. `bloodtest` audits all of them in a single offline pass, printing strictly redacted findings and exiting.
 
 ```sh
-git clone https://github.com/Vaestro/bloodtest
-cd bloodtest
-blood build --release -o ./bloodtest
-./bloodtest
+brew install Vaestro/tap/bloodtest
+bloodtest
 ```
+
+![bloodtest v0.2.1 terminal scorecard on synthetic benchmark corpus](docs/scorecard-synthetic.png)
 
 ## Do not trust me, verify it
 
@@ -82,18 +82,37 @@ The full default scan runs cleanly inside the sandbox.
 
 There is no remote pipe-to-shell installer. Our own scanner flags that pattern.
 
-### Prebuilt macOS arm64 release tarball
+### Homebrew (macOS arm64 and Linux x64)
 
-Download `bloodtest-v0.2.1-darwin-arm64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Vaestro/bloodtest/releases/tag/v0.2.1), verify integrity before extracting:
+```sh
+brew install Vaestro/tap/bloodtest
+```
+
+The tap formula lives in [Vaestro/homebrew-tap](https://github.com/Vaestro/homebrew-tap) (mirrored in [`Formula/bloodtest.rb`](Formula/bloodtest.rb)) and verifies the exact `v0.2.1` release tarball SHA-256.
+
+### Prebuilt release tarballs (macOS arm64 & Linux x64)
+
+Download the matching archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Vaestro/bloodtest/releases/tag/v0.2.1), verify integrity before extracting:
+
+**macOS arm64:**
 
 ```sh
 curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.1/bloodtest-v0.2.1-darwin-arm64.tar.gz
 curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.1/SHA256SUMS.txt
-shasum -a 256 -c SHA256SUMS.txt
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
 tar -xzf bloodtest-v0.2.1-darwin-arm64.tar.gz
 ```
 
-Note: `SHA256SUMS.txt` verifies download integrity, not signing identity; prebuilt v0.2.1 binaries are not Developer ID signed or notarized. If you download the tarball in a web browser on macOS, Gatekeeper attaches a quarantine attribute; inspect the binary first (Check 2 above) and clear quarantine with `xattr -d com.apple.quarantine ./bloodtest` if needed (CLI downloads via `curl` do not set quarantine). A ready-to-tap Homebrew formula pointing at the v0.2.1 release tarball and its verified SHA-256 is in [`Formula/bloodtest.rb`](Formula/bloodtest.rb).
+**Linux x64:**
+
+```sh
+curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.1/bloodtest-v0.2.1-linux-x64.tar.gz
+curl -fsSLO https://github.com/Vaestro/bloodtest/releases/download/v0.2.1/SHA256SUMS.txt
+sha256sum --ignore-missing -c SHA256SUMS.txt
+tar -xzf bloodtest-v0.2.1-linux-x64.tar.gz
+```
+
+Note: `SHA256SUMS.txt` verifies download integrity, not signing identity; prebuilt v0.2.1 binaries are not Developer ID signed or notarized. If you download the macOS tarball in a web browser, Gatekeeper attaches a quarantine attribute; inspect the binary first (Check 2 above) and clear quarantine with `xattr -d com.apple.quarantine ./bloodtest` if needed (CLI downloads via `curl` and Homebrew do not set browser quarantine).
 
 ### Build from source
 
@@ -108,8 +127,8 @@ blood build --release -o ./bloodtest
 
 ## Platform support
 
-- **macOS (arm64 tested; x86_64 supported):** full support, including Electron/Chromium caches, Local Storage LevelDB, `app.asar` + custom `.node` addons, LaunchAgents, and opt-in `--posture` CIS checks.
-- **Linux (partial support, source-built):** supports transcripts, `~/.config/*` Electron caches & LevelDB, skills, MCP configs, shell RC, XDG autostart, and systemd user units (`app.asar` bundle scanning and macOS `.node` symbol checks are macOS-focused; `--posture` macOS checks report `UNAVAILABLE`).
+- **macOS (arm64 prebuilt & CI-verified; x86_64 source-buildable):** full support, including Electron/Chromium caches, Local Storage LevelDB, `app.asar` + custom `.node` addons, LaunchAgents, and manual CIS commands via `--posture`.
+- **Linux (x64 prebuilt & CI-verified):** supports transcripts, `~/.config/*` Electron caches & LevelDB, skills, MCP configs, shell RC, XDG autostart, and systemd user units (`app.asar` bundle scanning and macOS `.node` symbol checks are macOS-focused).
 
 ## Sample output
 
